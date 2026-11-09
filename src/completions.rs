@@ -686,7 +686,7 @@ fn complete_cmdarg(
         "cancel" | "chats" | "dms" | "editor" | "edit" | "forget" | "invites" | "leave" |
         "bookmark" | "bookmarks" | "copylink" | "goto" | "permalink" | "members" | "mentions" |
         "message" | "nicks" | "pin" | "pinned" | "unbookmark" | "unpin" | "replied" | "reply" |
-        "rooms" | "welcome" => {
+        "retry" | "discard" | "rooms" | "welcome" => {
             vec![]
         },
 

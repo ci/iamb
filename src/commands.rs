@@ -345,6 +345,28 @@ fn iamb_cancel(desc: CommandDescription, ctx: &mut ProgContext) -> ProgResult {
     return Ok(step);
 }
 
+fn iamb_retry(desc: CommandDescription, ctx: &mut ProgContext) -> ProgResult {
+    if !desc.arg.text.is_empty() {
+        return Result::Err(CommandError::InvalidArgument);
+    }
+
+    let ract = IambAction::Room(RoomAction::Retry);
+    let step = CommandStep::Continue(ract.into(), ctx.context.clone());
+
+    return Ok(step);
+}
+
+fn iamb_discard(desc: CommandDescription, ctx: &mut ProgContext) -> ProgResult {
+    if !desc.arg.text.is_empty() {
+        return Result::Err(CommandError::InvalidArgument);
+    }
+
+    let ract = IambAction::Room(RoomAction::Discard(desc.bang));
+    let step = CommandStep::Continue(ract.into(), ctx.context.clone());
+
+    return Ok(step);
+}
+
 fn iamb_edit(desc: CommandDescription, ctx: &mut ProgContext) -> ProgResult {
     if !desc.arg.text.is_empty() {
         return Result::Err(CommandError::InvalidArgument);
@@ -1379,6 +1401,16 @@ pub fn add_iamb_commands(cmds: &mut ProgramCommands) {
         f: iamb_reply,
     });
     cmds.add_command(ProgramCommand {
+        name: "retry".into(),
+        aliases: vec![],
+        f: iamb_retry,
+    });
+    cmds.add_command(ProgramCommand {
+        name: "discard".into(),
+        aliases: vec![],
+        f: iamb_discard,
+    });
+    cmds.add_command(ProgramCommand {
         name: "replied".into(),
         aliases: vec![],
         f: iamb_replied,
@@ -2107,6 +2139,27 @@ mod tests {
         assert_eq!(res, vec![(act.into(), ctx.clone())]);
 
         let res = cmds.input_cmd("redact Removed Removed", ctx.clone());
+        assert_eq!(res, Err(CommandError::InvalidArgument));
+    }
+
+    #[test]
+    fn test_cmd_retry_discard() {
+        let mut cmds = setup_test_commands();
+        let ctx = EditContext::default();
+
+        let res = cmds.input_cmd("retry", ctx.clone()).unwrap();
+        let act = IambAction::Room(RoomAction::Retry);
+        assert_eq!(res, vec![(act.into(), ctx.clone())]);
+
+        let res = cmds.input_cmd("discard", ctx.clone()).unwrap();
+        let act = IambAction::Room(RoomAction::Discard(false));
+        assert_eq!(res, vec![(act.into(), ctx.clone())]);
+
+        let res = cmds.input_cmd("discard!", ctx.clone()).unwrap();
+        let act = IambAction::Room(RoomAction::Discard(true));
+        assert_eq!(res, vec![(act.into(), ctx.clone())]);
+
+        let res = cmds.input_cmd("retry now", ctx.clone());
         assert_eq!(res, Err(CommandError::InvalidArgument));
     }
 

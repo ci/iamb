@@ -283,6 +283,7 @@ Remove your reaction from the selected message, however its Emoji was written.
 When no arguments are given, remove all of your reactions from the message.
 .It Sy ":redact [reason]"
 Redact the selected message with the optional reason.
+Redacting a message that hasn't been sent yet, shown in italics, stops it from being sent.
 .It Sy ":pin"
 Pin the selected message to the room.
 .It Sy ":unpin"
@@ -295,6 +296,19 @@ Cancel the currently drafted message including replies.
 Go to the message the current message replied to.
 .It Sy ":upload [path]"
 Upload an attachment and send it to the currently selected room.
+.It Sy ":retry"
+Try again to send the messages, reactions and other events in the current room that the
+homeserver rejected.
+Until a rejected request is retried or discarded, nothing sent after it in the same room goes out.
+Failed messages are labelled
+.Dq not sent ,
+and the error is shown above the message bar.
+A reaction the homeserver rejects because it's already on the message is discarded automatically.
+.It Sy ":discard"
+Discard the requests in the current room that the homeserver rejected, after asking to confirm.
+Use
+.Sy ":discard!"
+to skip the confirmation.
 .El
 
 .Sh "ROOM COMMANDS"

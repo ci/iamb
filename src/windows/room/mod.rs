@@ -13,6 +13,7 @@ use matrix_sdk::ruma::events::room::name::RoomNameEventContent;
 use matrix_sdk::ruma::events::room::topic::RoomTopicEventContent;
 use matrix_sdk::ruma::events::tag::TagInfo;
 use matrix_sdk::ruma::room::{AllowRule, Restricted as JoinRestrictions};
+use matrix_sdk::send_queue::{RoomSendQueueError, SendHandle};
 use modalkit::editing::context::EditContext;
 
 use crate::base::{MemberUpdateAction, RoomField};
@@ -65,6 +66,23 @@ fn hist_visibility_mode(name: impl Into<String>) -> IambResult<HistoryVisibility
     };
 
     Ok(mode)
+}
+
+/// The send handles of the requests in a room that the homeserver rejected.
+fn failed_handles(store: &ProgramStore, id: &RoomId) -> IambResult<Vec<SendHandle>> {
+    let handles: Vec<SendHandle> = store
+        .application
+        .rooms
+        .get(id)
+        .map(|info| info.unsent.failed().into_iter().map(|u| u.handle.clone()).collect())
+        .unwrap_or_default();
+
+    if handles.is_empty() {
+        let msg = "Nothing in this room failed to send";
+        return Err(UIError::Failure(msg.into()));
+    }
+
+    Ok(handles)
 }
 
 pub async fn room_command(
@@ -256,6 +274,51 @@ pub async fn room_command(
                     &store.application.settings,
                     &mut store.application.open_notifications,
                 );
+            }
+
+            Ok(vec![])
+        },
+        RoomAction::Retry => {
+            let room = store
+                .application
+                .get_joined_room(&id)
+                .ok_or(UIError::Application(IambError::NotJoined))?;
+            let handles = failed_handles(store, &id)?;
+
+            for handle in handles {
+                handle.unwedge().await.map_err(IambError::from)?;
+            }
+
+            // Resume the room's queue in case it was paused after the failure.
+            room.send_queue().set_enabled(true);
+
+            Ok(vec![])
+        },
+        RoomAction::Discard(skip_confirm) => {
+            let handles = failed_handles(store, &id)?;
+
+            if !skip_confirm {
+                let msg = match handles.len() {
+                    1 => "Discard the request that couldn't be sent?".to_string(),
+                    n => format!("Discard the {n} requests that couldn't be sent?"),
+                };
+                let act = IambAction::Room(RoomAction::Discard(true));
+                let prompt = PromptYesNo::new(msg, vec![Action::from(act)]);
+
+                return Err(UIError::NeedConfirm(Box::new(prompt)));
+            }
+
+            for handle in handles {
+                handle
+                    .abort()
+                    .await
+                    .map_err(RoomSendQueueError::from)
+                    .map_err(IambError::from)?;
+            }
+
+            // Resume the room's queue in case it was paused after the failure.
+            if let Some(room) = store.application.get_joined_room(&id) {
+                room.send_queue().set_enabled(true);
             }
 
             Ok(vec![])

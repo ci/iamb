@@ -79,7 +79,13 @@ use matrix_sdk::ruma::events::{
 use matrix_sdk::ruma::presence::PresenceState;
 use matrix_sdk::ruma::room::RoomType;
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::send_queue::{LocalEcho, LocalEchoContent, RoomSendQueueUpdate, SendQueueUpdate};
+use matrix_sdk::send_queue::{
+    LocalEcho,
+    LocalEchoContent,
+    RoomSendQueueUpdate,
+    SendHandle,
+    SendQueueUpdate,
+};
 use matrix_sdk::{AuthApi, OwnedServerName};
 use matrix_sdk::{
     ClientBuildError,
@@ -105,6 +111,7 @@ use crate::oauth::oauth_login;
 use crate::prelude::*;
 use crate::preview::{PreviewKind, PreviewManager};
 use crate::profile_changes::ProfileChanges;
+use crate::unsent::{Unsent, UnsentKind, is_duplicate_reaction};
 use crate::verifications;
 
 const DEFAULT_ENCRYPTION_SETTINGS: EncryptionSettings = EncryptionSettings {
@@ -119,6 +126,9 @@ const MIN_MSG_LOAD: u16 = 50;
 
 /// How long to wait before retrying receipts that we failed to send.
 const RECEIPT_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How long to wait before resuming a room's send queue after a network error.
+const SEND_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 type ReceiptKey = (OwnedRoomId, ReceiptThread, ReceiptType);
 type ReceiptUpdate = (OwnedRoomId, ReceiptThread, ReceiptType, OwnedEventId);
@@ -1181,8 +1191,19 @@ fn insert_local_echo(
     let LocalEcho { transaction_id, content } = echo;
 
     match content {
-        LocalEchoContent::Event { serialized_event, send_handle, .. } => {
+        LocalEchoContent::Event { serialized_event, send_handle, send_error } => {
             let content = serialized_event.deserialize()?;
+
+            // Keep track of every request, even ones not shown in the timeline, since a failed
+            // one holds back everything queued after it.
+            let unsent = Unsent {
+                handle: send_handle.clone(),
+                kind: UnsentKind::of(&content),
+                created_at: send_handle.created_at,
+                error: send_error.map(|e| e.to_string()),
+            };
+            info.unsent.insert(transaction_id.clone(), unsent);
+
             let AnyMessageLikeEventContent::RoomMessage(msg) = content else {
                 // XXX: Handle other event types
                 return Ok(());
@@ -1218,6 +1239,20 @@ fn insert_local_echo(
     Ok(())
 }
 
+/// Drop a reaction the homeserver says is already on the message, and carry on sending the rest
+/// of the room's queue.
+fn drop_duplicate_reaction(room: Option<MatrixRoom>, handle: SendHandle) {
+    tokio::spawn(async move {
+        if let Err(e) = handle.abort().await {
+            tracing::warn!("failed to drop duplicate reaction: {e}");
+        }
+
+        if let Some(room) = room {
+            room.send_queue().set_enabled(true);
+        }
+    });
+}
+
 async fn subscribe_sendqueue_forever(client: &Client, store: &AsyncProgramStore) {
     let own_user_id = client.user_id().unwrap();
     let mut receiver = client.send_queue().subscribe();
@@ -1226,15 +1261,24 @@ async fn subscribe_sendqueue_forever(client: &Client, store: &AsyncProgramStore)
     if let Ok(room_echos) = client.send_queue().local_echoes().await {
         let mut locked = store.lock().await;
         for (room_id, echos) in room_echos {
+            let room = client.get_room(&room_id);
             let info = locked.application.get_room_info(room_id);
             for echo in echos {
                 let _ = insert_local_echo(own_user_id.to_owned(), info, echo);
+            }
+
+            // Reactions that failed as duplicates in an earlier session still block the room.
+            for unsent in info.unsent.failed() {
+                if unsent.error.as_deref().is_some_and(is_duplicate_reaction) {
+                    drop_duplicate_reaction(room.clone(), unsent.handle.clone());
+                }
             }
         }
     }
 
     while let Ok(SendQueueUpdate { room_id, update }) = receiver.recv().await {
         let mut locked = store.lock().await;
+        let room = client.get_room(&room_id);
         let info = locked.application.get_room_info(room_id);
         match update {
             RoomSendQueueUpdate::NewLocalEvent(echo) => {
@@ -1266,14 +1310,53 @@ async fn subscribe_sendqueue_forever(client: &Client, store: &AsyncProgramStore)
                 *msg = new_content.into();
             },
 
-            RoomSendQueueUpdate::SendError { error, .. } => {
-                // XXX: Retry recoverable errors
-                locked.application.draw_error = Some(format!("Error sending message: {error}"));
+            // matrix-sdk pauses a room's queue after any error, and leaves resuming it to us.
+            RoomSendQueueUpdate::SendError { transaction_id, error, is_recoverable } => {
+                let error = error.to_string();
+
+                if is_recoverable {
+                    // Most likely a network problem, so try again in a bit.
+                    let secs = SEND_RETRY_DELAY.as_secs();
+                    let msg = format!("Error sending message, retrying in {secs}s: {error}");
+                    locked.application.draw_error = Some(msg);
+
+                    if let Some(room) = room {
+                        tokio::spawn(async move {
+                            tokio::time::sleep(SEND_RETRY_DELAY).await;
+                            room.send_queue().set_enabled(true);
+                        });
+                    }
+                } else if is_duplicate_reaction(&error) &&
+                    let Some(unsent) = info.unsent.get(&transaction_id)
+                {
+                    drop_duplicate_reaction(room, unsent.handle.clone());
+                } else {
+                    // Nothing else in the room is sent until this one is retried or discarded,
+                    // which picks the queue back up on its own once it's enabled.
+                    info.unsent.set_error(&transaction_id, Some(error.clone()));
+                    let msg = format!("Error sending message (:retry or :discard it): {error}");
+                    locked.application.draw_error = Some(msg);
+
+                    if let Some(room) = room {
+                        room.send_queue().set_enabled(true);
+                    }
+                }
+            },
+            RoomSendQueueUpdate::RetryEvent { transaction_id } => {
+                info.unsent.set_error(&transaction_id, None);
             },
             RoomSendQueueUpdate::CancelledLocalEvent { transaction_id } => {
-                info.echo_keys.remove(&transaction_id);
+                info.unsent.remove(&transaction_id);
+
+                if let Some(EchoLocation::Message(thread, key)) =
+                    info.echo_keys.remove(&transaction_id)
+                {
+                    info.get_thread_mut(thread).remove(&key);
+                }
             },
             RoomSendQueueUpdate::SentEvent { transaction_id, event_id } => {
+                info.unsent.remove(&transaction_id);
+
                 if let Some(location) = info.echo_keys.get_mut(&transaction_id) {
                     let location = std::mem::replace(location, EchoLocation::Replaced(event_id));
 
@@ -1283,7 +1366,7 @@ async fn subscribe_sendqueue_forever(client: &Client, store: &AsyncProgramStore)
                 }
             },
 
-            RoomSendQueueUpdate::RetryEvent { .. } | RoomSendQueueUpdate::MediaUpload { .. } => {
+            RoomSendQueueUpdate::MediaUpload { .. } => {
                 // Ignore these events
             },
         }

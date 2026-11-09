@@ -65,6 +65,7 @@ use crate::message::poll::{
 use crate::notifications::NotificationHandle;
 use crate::prelude::*;
 use crate::profile_changes::ProfileChanges;
+use crate::unsent::UnsentRequests;
 use crate::util::same_emoji;
 
 /// The set of characters used in different Matrix IDs.
@@ -697,6 +698,14 @@ pub enum RoomAction {
 
     /// Mark the room as read/unread.
     SetUnread(bool),
+
+    /// Try sending the requests in this room that the homeserver rejected again.
+    Retry,
+
+    /// Discard the requests in this room that the homeserver rejected.
+    ///
+    /// The [bool] argument indicates whether to skip confirmation.
+    Discard(bool),
 }
 
 /// An action that joins  a room.
@@ -1438,6 +1447,9 @@ pub struct RoomInfo {
     pub keys: HashMap<OwnedEventId, EventLocation>,
     pub echo_keys: HashMap<OwnedTransactionId, EchoLocation>,
 
+    /// Requests waiting in this room's send queue, including ones that failed.
+    pub unsent: UnsentRequests,
+
     /// The messages loaded for this room.
     messages: Messages,
 
@@ -1504,6 +1516,7 @@ impl Default for RoomInfo {
             keys: Default::default(),
             flags: Default::default(),
             echo_keys: Default::default(),
+            unsent: Default::default(),
             event_receipts: Default::default(),
             user_receipts: Default::default(),
             reactions: Default::default(),

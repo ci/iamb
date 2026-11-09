@@ -1154,7 +1154,12 @@ impl Message {
     /// The labels shown under the message, like "(pinned, edited)".
     fn labels(&self, info: &RoomInfo) -> Option<String> {
         let event_id = self.event.event_id();
+        let failed = match &self.event {
+            MessageEvent::Local(txn_id, ..) => info.unsent.is_failed(txn_id),
+            _ => false,
+        };
         let labels = [
+            ("not sent", failed),
             ("pinned", event_id.is_some_and(|id| info.is_pinned(id))),
             ("bookmarked", event_id.is_some_and(|id| info.bookmarked.contains(id))),
             ("edited", self.event.is_edited()),

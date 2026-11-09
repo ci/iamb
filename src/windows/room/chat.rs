@@ -887,6 +887,12 @@ pub async fn msg_react(
         return Err(err);
     }
 
+    // The homeserver rejects a second identical reaction, so don't queue one behind the first.
+    if info.unsent.is_reacting(&event_id, &emoji, literal) {
+        let msg = format!("Your {emoji} reaction to this message hasn’t been sent yet");
+        return Err(UIError::Failure(msg));
+    }
+
     let emoji = if literal {
         emoji
     } else {
@@ -1458,7 +1464,18 @@ impl StatefulWidget for Chat<'_> {
                         .centered(),
                     )
                 } else {
-                    None
+                    // Nothing else in the room gets sent until a failure is dealt with.
+                    let info = self.store.application.rooms.get(state.id());
+                    info.and_then(|info| info.unsent.describe_failures()).map(|failure| {
+                        Line::from(vec![
+                            Span::from(failure).bold(),
+                            Span::from(". Use "),
+                            Span::from(":retry").bold(),
+                            Span::from(" or "),
+                            Span::from(":discard").bold(),
+                            Span::from(" to keep sending."),
+                        ])
+                    })
                 }
             },
             (None, None, Some(_)) => Some(Line::from("Replying in thread")),

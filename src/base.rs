@@ -85,6 +85,9 @@ fn is_mxid_char(c: char) -> bool {
 
 const ROOM_FETCH_DEBOUNCE: Duration = Duration::from_secs(2);
 
+/// How many times an open room loads older messages to fill in history that a sync skipped.
+const HISTORY_GAP_LOADS: u8 = 30;
+
 /// Empty type used solely to implement [ApplicationInfo].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IambInfo {}
@@ -1478,6 +1481,22 @@ pub struct RoomInfo {
     /// Whether all messages are loaded.
     pub reached_timeline_start: bool,
 
+    /// History that a sync skipped over, as the message that follows each hole and the last one
+    /// that was loaded before it. Whatever was sent in between is missing until older messages
+    /// are loaded.
+    history_gaps: BTreeMap<MessageKey, MessageKey>,
+
+    /// How many times older messages were loaded without filling in the skipped history.
+    history_gap_loads: u8,
+
+    /// Events seen in this room that aren't shown anywhere, like redactions and hidden state
+    /// events, and where they'd sort among the messages. Read receipts can point at them.
+    unshown: HashMap<OwnedEventId, MessageKey>,
+
+    /// The newest event the last sync brought for this room. Older messages are loaded from the
+    /// SDK's event cache, which takes a sync in a little after we do.
+    pub synced: Option<OwnedEventId>,
+
     /// The time that we last fetched scrollback for this room.
     pub fetch_last: Option<Instant>,
 
@@ -1523,6 +1542,10 @@ impl Default for RoomInfo {
             threads: Default::default(),
             fetching: Default::default(),
             reached_timeline_start: false,
+            history_gaps: Default::default(),
+            history_gap_loads: 0,
+            unshown: Default::default(),
+            synced: None,
             fetch_last: Default::default(),
             users_typing: Default::default(),
             display_names: Default::default(),
@@ -1583,6 +1606,119 @@ impl RoomInfo {
             Some(ev)
         } else {
             None
+        }
+    }
+
+    /// Remember an event that isn't shown anywhere, unless it turned out to be.
+    pub fn insert_unshown(&mut self, event_id: OwnedEventId, ts: MilliSecondsSinceUnixEpoch) {
+        if !self.keys.contains_key(&event_id) {
+            let key = MessageKey { ts: ts.into(), id: event_id.clone().into() };
+            self.unshown.insert(event_id, key);
+        }
+    }
+
+    /// Where a read receipt on an event sits among the room's messages: at the message itself,
+    /// or where an event that isn't shown would sort.
+    pub fn get_read_key(&self, event_id: &EventId) -> Option<&MessageKey> {
+        self.get_message_key(event_id).or_else(|| self.unshown.get(event_id))
+    }
+
+    /// Note that a sync skipped over the history before `oldest`, the oldest event it sent.
+    ///
+    /// The server only sends the newest few events of a room when a lot happened since the last
+    /// sync, like after being offline. Nothing is missing unless something older is loaded:
+    /// otherwise loading older messages as usual carries on from there.
+    ///
+    /// Such a sync also sends how the room's state changed over the history it skipped
+    /// (`sync_state`). Those events are among the messages by now, but they're from inside the
+    /// hole, or from long before it for members that are being loaded lazily, so they don't
+    /// tell where the loaded history ends.
+    pub fn insert_history_gap(&mut self, oldest: MessageKey, sync_state: &HashSet<OwnedEventId>) {
+        let loaded =
+            |key: &MessageKey| key.id.as_origin().is_none_or(|id| !sync_state.contains(id));
+        let before = |msgs: &Messages| {
+            msgs.range(..&oldest)
+                .rev()
+                .map(|(key, _)| key)
+                .find(|key| loaded(key))
+                .cloned()
+        };
+        let before = self
+            .threads
+            .values()
+            .filter_map(before)
+            .chain(before(&self.messages))
+            .max();
+
+        if let Some(before) = before {
+            self.history_gaps.entry(oldest).or_insert(before);
+            self.history_gap_loads = 0;
+            // The skipped history has to be loaded even if we'd reached the start before.
+            self.reached_timeline_start = false;
+        }
+    }
+
+    /// Whether a sync skipped over history that hasn't been loaded since: anywhere in the room,
+    /// or only after the given message.
+    pub fn has_history_gap(&self, after: Option<&MessageKey>) -> bool {
+        match after {
+            Some(key) => self.history_gaps.last_key_value().is_some_and(|(gap, _)| gap > key),
+            None => !self.history_gaps.is_empty(),
+        }
+    }
+
+    /// Whether to load older messages while the room is open, to fill in skipped history.
+    ///
+    /// This gives up after a while, so that a hole that never fills doesn't load the whole room.
+    pub fn wants_history_gap_load(&self) -> bool {
+        !self.history_gaps.is_empty() && self.history_gap_loads < HISTORY_GAP_LOADS
+    }
+
+    /// Whether an event has been seen in this room, shown or not.
+    pub fn has_seen(&self, event_id: &EventId) -> bool {
+        self.keys.contains_key(event_id) || self.unshown.contains_key(event_id)
+    }
+
+    /// Forget the skipped history that loading older messages has filled in.
+    ///
+    /// Older messages are loaded backwards from the newest ones, so a hole fills in from its
+    /// newest end: until then, what's missing comes before the oldest event loaded into it.
+    /// It's filled once loading gets back to events that had been seen before the hole opened
+    /// (`oldest_known` is the oldest of those among the events just `loaded`).
+    ///
+    /// A load that was already running when the sync skipped history carries on from before
+    /// everything that was loaded then, and says nothing about the hole. Neither does one that
+    /// finds nothing older to load: that can be an answer from before the sync was taken in.
+    pub fn fill_history_gaps(
+        &mut self,
+        loaded: &[MessageKey],
+        oldest_known: Option<&MessageKey>,
+        reached_start: bool,
+    ) {
+        let gaps = std::mem::take(&mut self.history_gaps);
+
+        for (after, before) in gaps {
+            let caught_up = reached_start || oldest_known.is_some_and(|known| *known <= before);
+
+            if caught_up && loaded.iter().any(|key| *key >= before) {
+                continue;
+            }
+
+            let after = loaded
+                .iter()
+                .filter(|key| before < **key && **key < after)
+                .min()
+                .cloned()
+                .unwrap_or(after);
+            self.history_gaps.insert(after, before);
+        }
+
+        if self.history_gaps.is_empty() {
+            self.history_gap_loads = 0;
+        } else {
+            self.history_gap_loads = self.history_gap_loads.saturating_add(1);
+            // Whatever start a load reached, it wasn't by way of the skipped history.
+            self.reached_timeline_start = false;
         }
     }
 
@@ -2922,6 +3058,8 @@ impl ChatStore {
             let room_id = room.room_id().to_owned();
             let room = self.rooms.get_or_default(room_id.clone());
             room.reached_timeline_start = false;
+            // The cache no longer has what the last sync brought, so don't wait for it.
+            room.synced = None;
             self.need_load.need_messages(room_id.to_owned());
         }
         Ok(())
@@ -3776,6 +3914,115 @@ pub mod tests {
                 Span::from(" is typing...")
             ])
         );
+    }
+
+    #[test]
+    fn test_history_gaps() {
+        let at = |ts: u32, id: &str| {
+            MessageKey {
+                ts: MilliSecondsSinceUnixEpoch(ts.into()).into(),
+                id: OwnedEventId::try_from(id).unwrap().into(),
+            }
+        };
+
+        // The mock messages sort as 2, 3, 4, 5, 1.
+        let mut info = mock_room();
+        assert!(!info.has_history_gap(None));
+
+        // Nothing is loaded before the oldest message, so nothing is missing in between: loading
+        // older messages carries on from there as usual.
+        info.insert_history_gap(MSG2_KEY.clone(), &HashSet::new());
+        assert!(!info.has_history_gap(None));
+
+        // A sync skipped over whatever was sent between messages 4 and 5.
+        info.reached_timeline_start = true;
+        info.insert_history_gap(MSG5_KEY.clone(), &HashSet::new());
+        assert!(info.has_history_gap(None));
+        assert!(info.wants_history_gap_load());
+        assert!(!info.reached_timeline_start);
+
+        // That only matters to someone who stopped reading before it.
+        assert!(info.has_history_gap(Some(&MSG4_KEY)));
+        assert!(!info.has_history_gap(Some(&MSG5_KEY)));
+        assert!(!info.has_history_gap(Some(&MSG1_KEY)));
+
+        // Loading older messages that are all new hasn't caught up with what was loaded before:
+        // what's missing now comes before the oldest of them.
+        // (Message 4 was sent at 2, and message 5 at 8.)
+        let filled = at(7, "$filled:example.com");
+        info.fill_history_gaps(std::slice::from_ref(&filled), None, false);
+        assert!(info.has_history_gap(Some(&MSG4_KEY)));
+        assert!(!info.has_history_gap(Some(&filled)));
+
+        // Going back over events from after the hole doesn't fill it in either.
+        info.fill_history_gaps(std::slice::from_ref(&MSG5_KEY), Some(&MSG5_KEY), false);
+        assert!(info.has_history_gap(Some(&MSG4_KEY)));
+
+        // Nor does a load that was already running when the history was skipped. It brings
+        // events from before everything that was loaded, and can even reach the room's start.
+        let ancient = at(0, "$ancient:example.com");
+        info.fill_history_gaps(std::slice::from_ref(&ancient), None, false);
+        info.fill_history_gaps(&[ancient.clone(), MSG2_KEY.clone()], Some(&MSG2_KEY), false);
+        info.reached_timeline_start = true;
+        info.fill_history_gaps(&[ancient], None, true);
+        assert!(info.has_history_gap(Some(&MSG4_KEY)));
+        assert!(!info.has_history_gap(Some(&filled)));
+        assert!(!info.reached_timeline_start);
+
+        // Reaching an event that was loaded before the skipped history does.
+        info.fill_history_gaps(&[MSG4_KEY.clone(), MSG3_KEY.clone()], Some(&MSG3_KEY), false);
+        assert!(!info.has_history_gap(None));
+        assert!(!info.wants_history_gap_load());
+
+        // The state changes that come with such a sync are from inside the hole, so they don't
+        // count as loaded before it. Here message 4 is one, so messages 3 and 5 are the ends.
+        info.insert_history_gap(MSG5_KEY.clone(), &HashSet::from([MSG4_EVID.clone()]));
+        info.fill_history_gaps(std::slice::from_ref(&MSG4_KEY), Some(&MSG4_KEY), false);
+        assert!(info.has_history_gap(Some(&MSG3_KEY)));
+        assert!(!info.has_history_gap(Some(&MSG4_KEY)));
+        info.fill_history_gaps(std::slice::from_ref(&MSG3_KEY), Some(&MSG3_KEY), false);
+        assert!(!info.has_history_gap(None));
+
+        // Being told that there's nothing older left to load doesn't: that can be an answer
+        // from before the sync that skipped the history was taken in.
+        info.insert_history_gap(MSG5_KEY.clone(), &HashSet::new());
+        info.insert_history_gap(MSG1_KEY.clone(), &HashSet::new());
+        info.reached_timeline_start = true;
+        info.fill_history_gaps(&[], None, true);
+        assert!(info.has_history_gap(Some(&MSG4_KEY)));
+        assert!(info.has_history_gap(Some(&MSG5_KEY)));
+        assert!(!info.reached_timeline_start);
+
+        // With two holes, the newer one fills in first, and then loading carries on into the
+        // older one.
+        let newer = at(100, "$newer:example.com");
+        info.fill_history_gaps(std::slice::from_ref(&newer), None, false);
+        assert!(info.has_history_gap(Some(&MSG5_KEY)));
+        assert!(!info.has_history_gap(Some(&newer)));
+        info.fill_history_gaps(
+            &[at(50, "$new:example.com"), MSG5_KEY.clone()],
+            Some(&MSG5_KEY),
+            false,
+        );
+        assert!(!info.has_history_gap(Some(&MSG5_KEY)));
+        assert!(info.has_history_gap(Some(&MSG4_KEY)));
+        // The start of the room counts as long as the load came by way of the hole.
+        info.reached_timeline_start = true;
+        info.fill_history_gaps(&[filled, MSG4_KEY.clone()], None, true);
+        assert!(!info.has_history_gap(None));
+        assert!(info.reached_timeline_start);
+
+        // An open room stops loading for a hole that never fills, but it's still known about.
+        // A newly skipped stretch starts the count again.
+        info.insert_history_gap(MSG1_KEY.clone(), &HashSet::new());
+        for _ in 0..HISTORY_GAP_LOADS {
+            assert!(info.wants_history_gap_load());
+            info.fill_history_gaps(&[], None, false);
+        }
+        assert!(!info.wants_history_gap_load());
+        assert!(info.has_history_gap(None));
+        info.insert_history_gap(MSG5_KEY.clone(), &HashSet::new());
+        assert!(info.wants_history_gap_load());
     }
 
     #[test]

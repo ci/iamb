@@ -1346,7 +1346,8 @@ impl Message {
         let mut protos = Vec::new();
 
         // Show the message that this one replied to, if any.
-        let reply = self.reply_to().or_else(|| self.thread_root()).map(|e| info.get_event(&e));
+        // It might have been fetched on its own, when it's older than what's loaded.
+        let reply = self.reply_to().or_else(|| self.thread_root()).map(|e| info.get_pinned(&e));
         if let Some(r) = reply {
             if let Some(r) = r {
                 // Format the reply header, push it into the `Text` buffer, and get any image.
@@ -2183,6 +2184,38 @@ pub mod tests {
         assert!(!has_trackbar(&text, 60));
         let text = prev.show(Some(&msg), false, width, &info, &settings, &previews);
         assert!(has_trackbar(&text, 60));
+    }
+
+    #[test]
+    fn test_show_reply_to_fetched_message() {
+        use matrix_sdk::ruma::events::relation::{InReplyTo, Reply};
+        use matrix_sdk::ruma::events::room::message::{Relation, RoomMessageEventContent};
+
+        let settings = mock_settings();
+        let previews = PreviewManager::new(&settings);
+        let mut info = mock_room();
+        let shown = |text: Text| {
+            text.lines
+                .iter()
+                .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // A reply to a message that's older than anything loaded.
+        let old = OwnedEventId::try_from("$old:example.com").unwrap();
+        let mut content = RoomMessageEventContent::text_plain("me too");
+        content.relates_to = Some(Relation::Reply(Reply::new(InReplyTo::new(old.clone()))));
+        let reply = mock_room1_message(content, TEST_USER2.clone(), MSG5_KEY.clone());
+
+        let text = shown(reply.show(None, false, 60, &info, &settings, &previews));
+        assert!(text.contains("Original message not loaded"), "{text}");
+
+        // Once the message has been fetched on its own, it's quoted.
+        info.insert_pinned(old, Some(mock_message1()));
+        let text = shown(reply.show(None, false, 60, &info, &settings, &previews));
+        assert!(!text.contains("Original message not loaded"), "{text}");
+        assert!(text.contains("writhe"), "{text}");
     }
 
     #[test]

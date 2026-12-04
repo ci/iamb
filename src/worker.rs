@@ -16,6 +16,7 @@ use matrix_sdk::config::{RequestConfig, SyncSettings};
 use matrix_sdk::deserialized_responses::RawSyncOrStrippedState;
 use matrix_sdk::deserialized_responses::{TimelineEvent, TimelineEventKind};
 use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
+use matrix_sdk::event_cache::RoomEventCache;
 use matrix_sdk::event_handler::Ctx;
 use matrix_sdk::notification_settings::RoomNotificationMode;
 use matrix_sdk::room::RoomMember;
@@ -86,10 +87,12 @@ use matrix_sdk::send_queue::{
     SendHandle,
     SendQueueUpdate,
 };
+use matrix_sdk::sync::{RoomUpdates, State};
 use matrix_sdk::{AuthApi, OwnedServerName};
 use matrix_sdk::{
     ClientBuildError,
     Error as MatrixError,
+    LoopCtrl,
     RoomDisplayName,
     RoomMemberships,
     reqwest,
@@ -123,6 +126,10 @@ const DEFAULT_ENCRYPTION_SETTINGS: EncryptionSettings = EncryptionSettings {
 const IAMB_DEVICE_NAME: &str = "iamb";
 const IAMB_USER_AGENT: &str = "iamb";
 const MIN_MSG_LOAD: u16 = 50;
+
+/// How long to wait for the SDK's event cache to take in a sync before loading from it anyway.
+const CACHE_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
+const CACHE_SYNC_POLL: Duration = Duration::from_millis(50);
 
 /// How long to wait before retrying receipts that we failed to send.
 const RECEIPT_RETRY_INTERVAL: Duration = Duration::from_secs(2);
@@ -315,7 +322,7 @@ async fn run_plan(client: &Client, store: &AsyncProgramStore, plan: Plan) {
                 return;
             };
 
-            let res = load_older_one(&room).await;
+            let res = load_older_one(&room, store).await;
             let sessions = res
                 .as_ref()
                 .map(|(_, msgs)| undecrypted_sessions(msgs))
@@ -669,11 +676,44 @@ async fn get_receipts_for_timeline_events(
     msgs
 }
 
-async fn load_older_one(room: &MatrixRoom) -> MessageFetchResult {
+/// Wait for the SDK's event cache to take in the newest event a sync brought for a room.
+///
+/// The cache handles a sync on a task of its own, room by room, some time after the event
+/// handlers ran. Until then it answers as if the sync hadn't happened: it loads older messages
+/// from before everything it skipped, and after a restart it offers the events from the last
+/// run, leaving whatever was sent in between out without a trace.
+async fn cache_synced(store: &AsyncProgramStore, room_id: &RoomId, cache: &RoomEventCache) {
+    let synced = |locked: &mut ProgramStore| {
+        locked.application.rooms.get(room_id).and_then(|info| info.synced.clone())
+    };
+    let Some(event_id) = synced(store.lock().await.deref_mut()) else {
+        return;
+    };
+
+    let wait = async {
+        while let Ok(None) = cache.find_event(&event_id).await {
+            tokio::time::sleep(CACHE_SYNC_POLL).await;
+        }
+    };
+
+    if tokio::time::timeout(CACHE_SYNC_TIMEOUT, wait).await.is_err() {
+        tracing::warn!(?event_id, "The event cache hasn't taken in the last sync, loading anyway");
+
+        // Don't hold up every load for an event that it turns out not to keep.
+        let mut locked = store.lock().await;
+
+        if synced(locked.deref_mut()).as_ref() == Some(&event_id) {
+            locked.application.rooms.get_or_default(room_id.to_owned()).synced = None;
+        }
+    }
+}
+
+async fn load_older_one(room: &MatrixRoom, store: &AsyncProgramStore) -> MessageFetchResult {
     // Update cached encryption state. This is a noop if the state is already cached.
     let _ = room.request_encryption_state().await;
 
     let (cache, _drop_handle) = room.event_cache().await.map_err(IambError::from)?;
+    cache_synced(store, room.room_id(), &cache).await;
 
     let outcome = cache
         .pagination()
@@ -705,6 +745,7 @@ fn insert_msgs_and_receipts(
     for (msg, thread, receipts) in msgs {
         let sender = msg.sender().to_owned();
         let _ = presences.get_or_default(sender);
+        let (event_id, ts) = (msg.event_id().to_owned(), msg.origin_server_ts());
 
         for user_id in receipts {
             info.set_receipt(thread.clone(), user_id, msg.event_id().to_owned());
@@ -758,7 +799,6 @@ fn insert_msgs_and_receipts(
                     "Ignoring unimplemented event type {}",
                     ev.event_type()
                 );
-                continue;
             },
             AnyTimelineEvent::State(msg) => {
                 let msg = AnySyncStateEvent::from(msg);
@@ -769,6 +809,100 @@ fn insert_msgs_and_receipts(
                 }
             },
         }
+
+        // Read receipts can point at events that aren't shown.
+        info.insert_unshown(event_id, ts);
+    }
+}
+
+/// Where an event sorts among a room's messages.
+fn event_key(ev: &AnyTimelineEvent) -> MessageKey {
+    MessageKey {
+        ts: ev.origin_server_ts().into(),
+        id: ev.event_id().to_owned().into(),
+    }
+}
+
+/// Where the events just loaded sort, and the oldest of those that had been seen already.
+///
+/// Call this before inserting them. See [`RoomInfo::fill_history_gaps`].
+fn loaded_keys(
+    info: &RoomInfo,
+    msgs: &[MessageAndReceipts],
+) -> (Vec<MessageKey>, Option<MessageKey>) {
+    let loaded = msgs.iter().map(|(msg, ..)| event_key(msg)).collect();
+    let known = msgs
+        .iter()
+        .filter(|(msg, ..)| info.has_seen(msg.event_id()))
+        .map(|(msg, ..)| event_key(msg))
+        .min();
+
+    (loaded, known)
+}
+
+/// The rooms whose history a sync skipped over, with the oldest event it sent for each, and the
+/// changes to the room's state that it sent to make up for what it skipped.
+///
+/// When a lot has happened since the last sync, like after being offline, the server only sends
+/// the newest few events of a room ("limited"), and the rest has to be loaded like older
+/// messages are.
+fn skipped_history(rooms: &RoomUpdates) -> Vec<(OwnedRoomId, MessageKey, HashSet<OwnedEventId>)> {
+    rooms
+        .joined
+        .iter()
+        .filter(|(_, update)| update.timeline.limited && update.timeline.prev_batch.is_some())
+        .filter_map(|(room_id, update)| {
+            let oldest = update
+                .timeline
+                .events
+                .iter()
+                .filter_map(|ev| {
+                    Some(MessageKey {
+                        ts: ev.timestamp()?.into(),
+                        id: ev.event_id()?.to_owned().into(),
+                    })
+                })
+                .min()?;
+
+            let (State::Before(state) | State::After(state)) = &update.state;
+            let state = state
+                .iter()
+                .filter_map(|ev| ev.get_field::<OwnedEventId>("event_id").ok().flatten())
+                .collect();
+
+            Some((room_id.clone(), oldest, state))
+        })
+        .collect()
+}
+
+/// Take note of what a sync brought that the event handlers don't: which rooms it skipped
+/// history in, so that it's loaded when it's needed, and the events that aren't shown anywhere.
+async fn note_sync(store: &AsyncProgramStore, rooms: &RoomUpdates) {
+    let skipped = skipped_history(rooms);
+    let mut locked = store.lock().await;
+    let ChatStore { rooms: infos, .. } = &mut locked.application;
+
+    for (room_id, update) in rooms.joined.iter() {
+        if update.timeline.events.is_empty() {
+            continue;
+        }
+
+        let info = infos.get_or_default(room_id.clone());
+
+        // The event handlers have run by now, so whatever isn't loaded isn't shown.
+        for ev in update.timeline.events.iter() {
+            if let (Some(event_id), Some(ts)) = (ev.event_id(), ev.timestamp()) {
+                info.insert_unshown(event_id.to_owned(), ts);
+            }
+        }
+
+        if let Some(newest) = update.timeline.events.iter().rev().find_map(|ev| ev.event_id()) {
+            info.synced = Some(newest.to_owned());
+        }
+    }
+
+    for (room_id, oldest, state) in skipped {
+        infos.get_or_default(room_id).insert_history_gap(oldest, &state);
     }
 }
 
@@ -791,6 +925,8 @@ fn load_insert(
 
     match res {
         Ok((reached_start, msgs)) => {
+            let (loaded, known) = loaded_keys(info, &msgs);
+
             insert_msgs_and_receipts(
                 msgs,
                 &room_id,
@@ -802,6 +938,7 @@ fn load_insert(
             );
 
             info.reached_timeline_start = reached_start;
+            info.fill_history_gaps(&loaded, known.as_ref(), reached_start);
 
             // check if more are needed
             let needs: Vec<_> = message_needs
@@ -890,6 +1027,8 @@ async fn load_initial_messages(client: Client, store: AsyncProgramStore) {
             },
         };
 
+        cache_synced(&store, room.room_id(), &cache).await;
+
         let events = match cache.events().await {
             Ok(events) => events,
             Err(e) => {
@@ -943,7 +1082,7 @@ async fn load_initial_messages(client: Client, store: AsyncProgramStore) {
             async {
                 let permit = permits.acquire().await;
 
-                let (reached_start, msgs) = match load_older_one(room).await {
+                let (reached_start, msgs) = match load_older_one(room, &store).await {
                     Ok(v) => v,
                     Err(e) => {
                         tracing::warn!(room_id = ?room.room_id(), "failed to paginate cached events: {e}");
@@ -957,6 +1096,7 @@ async fn load_initial_messages(client: Client, store: AsyncProgramStore) {
                 let ChatStore { presences, rooms, previews, profile_changes, settings, .. } =
                     &mut locked.application;
                 let info = rooms.get_or_default(room.room_id().to_owned());
+                let (loaded, known) = loaded_keys(info, &msgs);
                 info.reached_timeline_start = reached_start;
                 insert_msgs_and_receipts(
                     msgs,
@@ -967,6 +1107,7 @@ async fn load_initial_messages(client: Client, store: AsyncProgramStore) {
                     profile_changes,
                     settings,
                 );
+                info.fill_history_gaps(&loaded, known.as_ref(), reached_start);
                 drop(locked);
 
                 redecrypt_room(&client, &store, room.room_id(), &sessions).await;
@@ -1454,7 +1595,8 @@ pub async fn do_first_sync(client: &Client, store: &AsyncProgramStore) -> Result
 
     let settings = SyncSettings::new().filter(filter.into()).timeout(Duration::from_secs(0));
 
-    client.sync_once(settings).await?;
+    let response = client.sync_once(settings).await?;
+    note_sync(store, &response.rooms).await;
 
     client.send_queue().respawn_tasks_for_rooms_with_unsent_requests().await;
 
@@ -2699,11 +2841,26 @@ impl ClientWorker {
 
     fn start_sync(&mut self) -> IambResult<EditInfo> {
         let client = self.client.clone();
+        let store = self.store.clone();
         let sync_delay = Duration::from_millis(self.settings.tunables.sync_delay_ms);
         self.sync_handle = tokio::spawn(async move {
             loop {
                 let settings = SyncSettings::default();
-                let _ = client.sync(settings).await;
+                let _ = client
+                    .sync_with_result_callback(settings, |res| {
+                        let store = store.clone();
+
+                        async move {
+                            let response = res?;
+
+                            if let Some(store) = &store {
+                                note_sync(store, &response.rooms).await;
+                            }
+
+                            Ok(LoopCtrl::Continue)
+                        }
+                    })
+                    .await;
                 tokio::time::sleep(sync_delay).await;
             }
         })
@@ -2793,7 +2950,108 @@ impl ClientWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::mock_settings;
+    use crate::tests::*;
+    use matrix_sdk::ruma::event_id;
+    use matrix_sdk::sync::{JoinedRoomUpdate, Timeline};
+    use tokio::sync::Mutex as AsyncMutex;
+
+    fn sync_event(event_id: &EventId, ts: u64) -> TimelineEvent {
+        let event = serde_json::json!({
+            "type": "m.room.message",
+            "content": { "msgtype": "m.text", "body": "hello" },
+            "event_id": event_id,
+            "sender": &*TEST_USER2,
+            "origin_server_ts": ts,
+        });
+
+        TimelineEvent::from_plaintext(Raw::from_json(
+            serde_json::value::to_raw_value(&event).unwrap(),
+        ))
+    }
+
+    fn joined(limited: bool, prev_batch: Option<&str>, events: Vec<TimelineEvent>) -> RoomUpdates {
+        let timeline = Timeline {
+            limited,
+            prev_batch: prev_batch.map(Into::into),
+            events,
+        };
+        let update = JoinedRoomUpdate { timeline, ..Default::default() };
+        let mut rooms = RoomUpdates::default();
+        rooms.joined.insert(TEST_ROOM1_ID.clone(), update);
+        rooms
+    }
+
+    #[test]
+    fn test_skipped_history() {
+        let events = || vec![sync_event(&MSG5_EVID, 8), sync_event(&MSG3_EVID, 2)];
+
+        // An ordinary sync sent everything since the last one.
+        assert!(skipped_history(&joined(false, Some("t1"), events())).is_empty());
+        assert!(skipped_history(&joined(true, None, events())).is_empty());
+        assert!(skipped_history(&joined(true, Some("t1"), vec![])).is_empty());
+
+        // A limited one skipped whatever came before the oldest event it sent.
+        let skipped = skipped_history(&joined(true, Some("t1"), events()));
+        assert_eq!(skipped, vec![(TEST_ROOM1_ID.clone(), MSG3_KEY.clone(), HashSet::new())]);
+
+        // It also says how the room's state changed over what it skipped.
+        let mut rooms = joined(true, Some("t1"), events());
+        let state = serde_json::json!({
+            "type": "m.room.topic",
+            "content": { "topic": "writhe" },
+            "event_id": &*MSG2_EVID,
+            "sender": &*TEST_USER1,
+            "origin_server_ts": 1,
+            "state_key": "",
+        });
+        let state = Raw::new(&state).unwrap().cast_unchecked();
+        rooms.joined.get_mut(&*TEST_ROOM1_ID).unwrap().state = State::Before(vec![state]);
+        let skipped = skipped_history(&rooms);
+        assert_eq!(skipped[0].2, HashSet::from([MSG2_EVID.clone()]));
+    }
+
+    #[tokio::test]
+    async fn test_note_sync() {
+        // The mock messages sort as 2, 3, 4, 5, 1.
+        let store = mock_store().await;
+        let room_id = TEST_ROOM1_ID.clone();
+        let store = Arc::new(AsyncMutex::new(store));
+        *store.lock().await.application.rooms.get_or_default(room_id.clone()) = mock_room();
+
+        // A reconnect only brought the newest message, after everything that's loaded: a hole.
+        let newest = event_id!("$newest:example.com");
+        let rooms = joined(true, Some("t1"), vec![sync_event(newest, 946681300)]);
+        note_sync(&store, &rooms).await;
+
+        let mut locked = store.lock().await;
+        let info = locked.application.rooms.get_or_default(room_id);
+        assert!(info.has_history_gap(Some(&MSG1_KEY)));
+
+        // Loading older messages waits for the SDK's event cache to have it.
+        assert_eq!(info.synced.as_deref(), Some(newest));
+
+        // Nothing inserted the event, so it isn't shown, but a receipt on it can be placed.
+        assert_eq!(info.get_read_key(newest).map(|key| key.ts.0.get().into()), Some(946681300u64));
+
+        // Loading older messages fills it in once it reaches one we had, here message 1.
+        let ev = serde_json::json!({
+            "type": "m.room.message",
+            "content": { "msgtype": "m.text", "body": "writhe" },
+            "event_id": &*MSG1_EVID,
+            "sender": &*TEST_USER1,
+            "origin_server_ts": 946681200,
+            "room_id": &*TEST_ROOM1_ID,
+        });
+        let ev: AnyTimelineEvent = serde_json::from_value(ev).unwrap();
+        let msgs = vec![(ev, ReceiptThread::Main, vec![])];
+        let (loaded, known) = loaded_keys(info, &msgs);
+        assert_eq!(loaded, vec![MSG1_KEY.clone()]);
+        assert_eq!(known, Some(MSG1_KEY.clone()));
+        assert_eq!(loaded_keys(info, &[]), (vec![], None));
+
+        info.fill_history_gaps(&loaded, known.as_ref(), false);
+        assert!(!info.has_history_gap(None));
+    }
 
     #[test]
     fn test_timeline_shows_state() {

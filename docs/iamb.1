@@ -126,6 +126,11 @@ on one to jump to it.
 .It Sy ":catchup"
 View unread messages from every room, grouped by room, without marking them as read.
 Messages that get marked as read stay in the window, dimmed, until it's refreshed.
+Older messages are loaded as far back as the last one that was read, including any that were
+sent while offline.
+Until then a room's heading says that earlier messages are loading, or that they weren't loaded
+after going a long way back.
+Only messages in a room's main timeline are shown, not the ones inside threads.
 Press
 .Sy Enter
 on a message to jump to it in its room.

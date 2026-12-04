@@ -1523,9 +1523,9 @@ impl StatefulWidget for Scrollback<'_> {
             );
         }
 
-        // Check whether we should load older messages for this room.
-        if state.need_more_messages(info) {
-            // If the top of the screen is the older message, load more.
+        // Check whether we should load older messages for this room: when the top of the screen
+        // is the oldest message, or when a sync skipped over history, which leaves a hole.
+        if state.need_more_messages(info) || info.wants_history_gap_load() {
             self.store.application.need_load.need_messages(state.room_id.to_owned());
         }
 

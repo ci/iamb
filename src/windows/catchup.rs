@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use modalkit::actions::{EditAction, EditorActions, HistoryAction};
 use modalkit_ratatui::list::{ListCursor, ListItem, ListState};
 
-use crate::base::CatchUpScope;
+use crate::base::{CatchUpScope, RoomNeeds};
 use crate::catchup::{ReadPoint, save_folds, unread_messages};
 use crate::prelude::*;
 use crate::windows::list_previews::{self, PreviewItem};
@@ -15,8 +15,24 @@ use crate::windows::list_previews::{self, PreviewItem};
 /// How long to wait between requests to load older messages for a room.
 const LOAD_DEBOUNCE: Duration = Duration::from_secs(2);
 
-/// How many times to load older messages for a room while looking for its read point.
+/// How many times to load older messages for a room while looking for its read point, or for
+/// history that a sync skipped over.
 const LOAD_ATTEMPTS: u8 = 30;
+
+/// How long to wait before asking again for the messages that others replied to.
+const REPLY_FETCH_DEBOUNCE: Duration = Duration::from_secs(5);
+
+/// Whether a room might have unread messages that aren't loaded, and so aren't shown.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Missing {
+    /// Everything since the user stopped reading is loaded.
+    #[default]
+    Nothing,
+    /// Older messages are being loaded.
+    Loading,
+    /// Older messages still weren't all there after loading a lot of them.
+    GaveUp,
+}
 
 pub type CatchUpListState = ListState<CatchUpItem, IambInfo>;
 
@@ -26,6 +42,7 @@ pub struct CatchUpSection {
     room_id: OwnedRoomId,
     title: String,
     unread: usize,
+    missing: Missing,
 }
 
 impl CatchUpSection {
@@ -35,10 +52,17 @@ impl CatchUpSection {
             0 => " · read".to_string(),
             n => format!(" · {n} unread"),
         };
+        // Say so when there might be more, rather than leaving messages out silently.
+        let missing = match self.missing {
+            Missing::Nothing => "",
+            Missing::Loading => " · loading earlier messages…",
+            Missing::GaveUp => " · earlier messages not loaded",
+        };
 
         Line::from(vec![
             Span::styled(format!("{marker} {}", self.title), heading),
             Span::styled(summary, style.fg(Color::Gray)),
+            Span::styled(missing, style.fg(Color::Yellow)),
         ])
     }
 }
@@ -216,8 +240,11 @@ pub struct CatchUpFeed {
     /// Every unread message seen since the last refresh, including those read since.
     seen: HashMap<OwnedRoomId, BTreeMap<MessageKey, OwnedEventId>>,
 
-    /// When we last asked to load older messages for each room.
+    /// When we last asked to load older messages for each room, and how many times so far.
     loads: HashMap<OwnedRoomId, (Instant, u8)>,
+
+    /// When we last asked for the messages that others replied to.
+    replies_fetched: Option<Instant>,
 }
 
 impl CatchUpFeed {
@@ -226,6 +253,44 @@ impl CatchUpFeed {
     pub fn refresh(&mut self) {
         self.order.clear();
         self.seen.clear();
+        self.replies_fetched = None;
+    }
+
+    /// Ask for older messages when a room's unread messages might not all be loaded.
+    ///
+    /// That's when we haven't loaded as far back as where the user stopped reading, and when a
+    /// sync skipped over history since then, which leaves a hole in what's loaded.
+    fn load_missing(
+        &mut self,
+        room_id: &RoomId,
+        info: &RoomInfo,
+        read: &ReadPoint,
+        need_load: &mut RoomNeeds,
+    ) -> Missing {
+        let missing = match read {
+            ReadPoint::Loaded(key) => info.has_history_gap(Some(key)),
+            ReadPoint::Unloaded(_) => !info.reached_timeline_start,
+            ReadPoint::Unknown => info.has_history_gap(None),
+        };
+
+        if !missing {
+            self.loads.remove(room_id);
+            return Missing::Nothing;
+        }
+
+        let load = self.loads.get(room_id);
+        let attempts = load.map(|(_, n)| *n).unwrap_or_default();
+
+        if attempts >= LOAD_ATTEMPTS {
+            return Missing::GaveUp;
+        }
+
+        if load.is_none_or(|(t, _)| t.elapsed() >= LOAD_DEBOUNCE) {
+            need_load.need_messages(room_id.to_owned());
+            self.loads.insert(room_id.to_owned(), (Instant::now(), attempts + 1));
+        }
+
+        Missing::Loading
     }
 
     /// Collapse or expand rooms in the set of collapsed rooms.
@@ -262,7 +327,7 @@ impl CatchUpFeed {
         }
     }
 
-    /// Add any rooms that have newly become unread, most important first.
+    /// Add any rooms that have newly become unread, or may have, most important first.
     fn add_rooms(&mut self, store: &ChatStore) {
         let mut rooms = store
             .sync_info
@@ -270,7 +335,14 @@ impl CatchUpFeed {
             .iter()
             .chain(store.sync_info.dms.iter())
             .filter(|room| !self.seen.contains_key(room.room_id()))
-            .filter(|room| room.num_unread_messages() > 0)
+            .filter(|room| {
+                // The unread count only covers what's loaded, so there can be unread messages
+                // in history that a sync skipped even when it's zero.
+                let skipped =
+                    store.rooms.get(room.room_id()).is_some_and(|i| i.has_history_gap(None));
+
+                room.num_unread_messages() > 0 || skipped
+            })
             .filter(|room| {
                 store
                     .rooms
@@ -331,7 +403,15 @@ impl CatchUpFeed {
         let user_id = &settings.profile.user_id;
         let mut items = vec![];
 
-        for room_id in self.order.iter() {
+        let fetch_replies =
+            self.replies_fetched.is_none_or(|t| t.elapsed() >= REPLY_FETCH_DEBOUNCE);
+        if fetch_replies {
+            self.replies_fetched = Some(Instant::now());
+        }
+
+        let order = std::mem::take(&mut self.order);
+
+        for room_id in order.iter() {
             let Some(room) = worker.client.get_room(room_id) else {
                 continue;
             };
@@ -345,19 +425,7 @@ impl CatchUpFeed {
             let unread_count = room.num_unread_messages();
             let unread = unread_messages(info, &read, unread_count, user_id);
 
-            // Load older messages until we find where the user stopped reading, or at least
-            // until there are as many as the SDK says are unread.
-            let load = self.loads.get(room_id);
-            let attempts = load.map(|(_, n)| *n).unwrap_or_default();
-            if let ReadPoint::Unloaded(event_id) = &read &&
-                !info.reached_timeline_start &&
-                (unread.len() as u64) < unread_count &&
-                attempts < LOAD_ATTEMPTS &&
-                load.is_none_or(|(t, _)| t.elapsed() >= LOAD_DEBOUNCE)
-            {
-                need_load.need_message(room_id.clone(), event_id.clone());
-                self.loads.insert(room_id.clone(), (Instant::now(), attempts + 1));
-            }
+            let missing = self.load_missing(room_id, info, &read, need_load);
 
             let seen = self.seen.entry(room_id.clone()).or_default();
             seen.extend(unread);
@@ -368,7 +436,21 @@ impl CatchUpFeed {
 
             let title = info.name.clone().unwrap_or_else(|| "Untitled Matrix Room".into());
             let unread = seen.keys().filter(|key| !read.has_read(key)).count();
-            let section = CatchUpSection { room_id: room_id.clone(), title, unread };
+            let section = CatchUpSection { room_id: room_id.clone(), title, unread, missing };
+
+            // Fetch the messages that these ones reply to, which are often older than anything
+            // that's loaded.
+            if fetch_replies {
+                let replied = seen
+                    .values()
+                    .filter_map(|event_id| info.get_event(event_id)?.reply_to())
+                    .filter(|id| info.get_pinned(id).is_none() && !info.pinned_unavailable(id))
+                    .collect::<Vec<_>>();
+
+                if !replied.is_empty() {
+                    need_load.need_events(room_id.clone(), replied);
+                }
+            }
 
             if catchup_collapsed.contains(room_id) {
                 items.extend(collapsed_item(seen, &read, section));
@@ -398,6 +480,8 @@ impl CatchUpFeed {
                 item.last = true;
             }
         }
+
+        self.order = order;
 
         for room_id in unnamed {
             store.need_full_members_once(&room_id);
@@ -699,6 +783,7 @@ pub(crate) mod tests {
             room_id: room_id.clone(),
             title: room.into(),
             unread: 0,
+            missing: Missing::Nothing,
         };
 
         CatchUpItem {
@@ -721,7 +806,12 @@ pub(crate) mod tests {
 
     fn collapsed_room(room: &str, read_up_to: Option<u64>) -> CatchUpItem {
         let room_id = OwnedRoomId::try_from(room).unwrap();
-        let section = CatchUpSection { room_id, title: room.into(), unread: 0 };
+        let section = CatchUpSection {
+            room_id,
+            title: room.into(),
+            unread: 0,
+            missing: Missing::Nothing,
+        };
         let seen = BTreeMap::from([
             (key(1, &MSG1_EVID), MSG1_EVID.clone()),
             (key(2, &MSG2_EVID), MSG2_EVID.clone()),
@@ -773,15 +863,120 @@ pub(crate) mod tests {
     #[test]
     fn test_section_line() {
         let room_id = OwnedRoomId::try_from("!a:example.com").unwrap();
-        let mut section = CatchUpSection { room_id, title: "general".into(), unread: 3 };
+        let mut section = CatchUpSection {
+            room_id,
+            title: "general".into(),
+            unread: 3,
+            missing: Missing::Nothing,
+        };
         let text =
             |line: Line| line.spans.iter().map(|s| s.content.to_string()).collect::<String>();
 
         assert_eq!(text(section.clone().into()), "▾ general · 3 unread");
         assert_eq!(text(section.line('▸', Style::default())), "▸ general · 3 unread");
 
+        // Rooms that might have more say so, rather than leaving messages out silently.
+        section.missing = Missing::Loading;
+        assert_eq!(
+            text(section.clone().into()),
+            "▾ general · 3 unread · loading earlier messages…"
+        );
+        section.missing = Missing::GaveUp;
+        assert!(text(section.clone().into()).contains("earlier messages not loaded"));
+        section.missing = Missing::Nothing;
+
         section.unread = 0;
         assert_eq!(text(section.into()), "▾ general · read");
+    }
+
+    #[test]
+    fn test_load_missing() {
+        // The mock messages sort as 2, 3, 4, 5, 1.
+        let room_id = TEST_ROOM1_ID.clone();
+        let mut feed = CatchUpFeed::default();
+        let mut need_load = RoomNeeds::default();
+        let mut info = mock_room();
+        let read = ReadPoint::Loaded(MSG4_KEY.clone());
+
+        // Everything since the read point is loaded.
+        assert_eq!(feed.load_missing(&room_id, &info, &read, &mut need_load), Missing::Nothing);
+        assert_eq!(need_load.rooms(), 0);
+
+        // A sync skipped over history after the read point: load it.
+        info.insert_history_gap(MSG5_KEY.clone(), &HashSet::new());
+        assert_eq!(feed.load_missing(&room_id, &info, &read, &mut need_load), Missing::Loading);
+        assert_eq!(need_load.rooms(), 1);
+
+        // It doesn't ask again straight away.
+        let mut need_load = RoomNeeds::default();
+        assert_eq!(feed.load_missing(&room_id, &info, &read, &mut need_load), Missing::Loading);
+        assert_eq!(need_load.rooms(), 0);
+
+        // History skipped before the read point has nothing unread in it.
+        let later = ReadPoint::Loaded(MSG5_KEY.clone());
+        assert_eq!(feed.load_missing(&room_id, &info, &later, &mut need_load), Missing::Nothing);
+
+        // After loading a lot without filling it in, it gives up, and says so.
+        feed.loads.insert(room_id.clone(), (Instant::now(), LOAD_ATTEMPTS));
+        assert_eq!(feed.load_missing(&room_id, &info, &read, &mut need_load), Missing::GaveUp);
+        assert_eq!(need_load.rooms(), 0);
+
+        // Refreshing doesn't start over, since it's often done many times in a row.
+        feed.refresh();
+        assert_eq!(feed.load_missing(&room_id, &info, &read, &mut need_load), Missing::GaveUp);
+
+        // Once older messages reach what was loaded before, nothing is missing.
+        info.fill_history_gaps(std::slice::from_ref(&MSG4_KEY), Some(&MSG4_KEY), false);
+        assert_eq!(feed.load_missing(&room_id, &info, &read, &mut need_load), Missing::Nothing);
+
+        // A read point that isn't loaded keeps loading until it's found, however many unread
+        // messages the SDK has counted, or until the room's start.
+        let mut need_load = RoomNeeds::default();
+        let unloaded = ReadPoint::Unloaded(OwnedEventId::try_from("$old:example.com").unwrap());
+        assert_eq!(feed.load_missing(&room_id, &info, &unloaded, &mut need_load), Missing::Loading);
+        assert_eq!(need_load.rooms(), 1);
+        info.reached_timeline_start = true;
+        assert_eq!(feed.load_missing(&room_id, &info, &unloaded, &mut need_load), Missing::Nothing);
+    }
+
+    /// Messages sent while offline used to vanish: the sync after reconnecting only brings the
+    /// newest few, and nothing loaded the ones it skipped.
+    #[test]
+    fn test_skipped_history_is_caught_up_on() {
+        // The mock messages sort as 2, 3, 4, 5, 1. Messages 2 and 3 were read before going
+        // offline, 4 and 5 were sent meanwhile, and the sync after only brought message 1.
+        let room_id = TEST_ROOM1_ID.clone();
+        let user_id = OwnedUserId::try_from("@someone:example.com").unwrap();
+        let mut info = mock_room();
+        let skipped = [MSG4_KEY.clone(), MSG5_KEY.clone()]
+            .map(|key| (key.clone(), info.get_thread_mut(None).remove(&key).unwrap()));
+        info.insert_history_gap(MSG1_KEY.clone(), &HashSet::new());
+
+        let read = ReadPoint::Loaded(MSG3_KEY.clone());
+        let unread = unread_messages(&info, &read, 1, &user_id);
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].0, *MSG1_KEY);
+
+        // The window knows that's not everything, and asks for the rest.
+        let mut feed = CatchUpFeed::default();
+        let mut need_load = RoomNeeds::default();
+        assert_eq!(feed.load_missing(&room_id, &info, &read, &mut need_load), Missing::Loading);
+        assert_eq!(need_load.rooms(), 1);
+
+        // Loading older messages brings the skipped ones, back to one that was loaded.
+        for (key, msg) in skipped {
+            info.get_thread_mut(None).insert(key, msg);
+        }
+        info.fill_history_gaps(
+            &[MSG5_KEY.clone(), MSG4_KEY.clone(), MSG3_KEY.clone()],
+            Some(&MSG3_KEY),
+            false,
+        );
+
+        let unread = unread_messages(&info, &read, 1, &user_id);
+        let keys = unread.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
+        assert_eq!(keys, vec![MSG4_KEY.clone(), MSG5_KEY.clone(), MSG1_KEY.clone()]);
+        assert_eq!(feed.load_missing(&room_id, &info, &read, &mut need_load), Missing::Nothing);
     }
 
     #[test]

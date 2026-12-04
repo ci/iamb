@@ -19,6 +19,9 @@ const LOAD_DEBOUNCE: Duration = Duration::from_secs(2);
 /// history that a sync skipped over.
 const LOAD_ATTEMPTS: u8 = 30;
 
+/// How long to wait before asking again for the messages that others replied to.
+const REPLY_FETCH_DEBOUNCE: Duration = Duration::from_secs(5);
+
 /// Whether a room might have unread messages that aren't loaded, and so aren't shown.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Missing {
@@ -239,6 +242,9 @@ pub struct CatchUpFeed {
 
     /// When we last asked to load older messages for each room, and how many times so far.
     loads: HashMap<OwnedRoomId, (Instant, u8)>,
+
+    /// When we last asked for the messages that others replied to.
+    replies_fetched: Option<Instant>,
 }
 
 impl CatchUpFeed {
@@ -247,6 +253,7 @@ impl CatchUpFeed {
     pub fn refresh(&mut self) {
         self.order.clear();
         self.seen.clear();
+        self.replies_fetched = None;
     }
 
     /// Ask for older messages when a room's unread messages might not all be loaded.
@@ -396,6 +403,12 @@ impl CatchUpFeed {
         let user_id = &settings.profile.user_id;
         let mut items = vec![];
 
+        let fetch_replies =
+            self.replies_fetched.is_none_or(|t| t.elapsed() >= REPLY_FETCH_DEBOUNCE);
+        if fetch_replies {
+            self.replies_fetched = Some(Instant::now());
+        }
+
         let order = std::mem::take(&mut self.order);
 
         for room_id in order.iter() {
@@ -424,6 +437,20 @@ impl CatchUpFeed {
             let title = info.name.clone().unwrap_or_else(|| "Untitled Matrix Room".into());
             let unread = seen.keys().filter(|key| !read.has_read(key)).count();
             let section = CatchUpSection { room_id: room_id.clone(), title, unread, missing };
+
+            // Fetch the messages that these ones reply to, which are often older than anything
+            // that's loaded.
+            if fetch_replies {
+                let replied = seen
+                    .values()
+                    .filter_map(|event_id| info.get_event(event_id)?.reply_to())
+                    .filter(|id| info.get_pinned(id).is_none() && !info.pinned_unavailable(id))
+                    .collect::<Vec<_>>();
+
+                if !replied.is_empty() {
+                    need_load.need_events(room_id.clone(), replied);
+                }
+            }
 
             if catchup_collapsed.contains(room_id) {
                 items.extend(collapsed_item(seen, &read, section));

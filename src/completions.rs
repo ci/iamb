@@ -5,7 +5,7 @@ use modalkit::editing::completion::{Completer, complete_path};
 use modalkit::editing::cursor::Cursor;
 use modalkit::env::vim::command::CommandDescription;
 
-use crate::base::MATRIX_ID_WORD;
+use crate::base::{DisplayNameStore, MATRIX_ID_WORD, is_mxid_char};
 use crate::prelude::*;
 
 mod parse {
@@ -823,12 +823,56 @@ fn complete_msgbar(
                 *cursor = bracket_cursor;
             }
 
-            info.display_names.complete_mention(&id)
+            mention_candidates(&info.display_names, &id)
         },
 
         // Unknown sigil.
         Some(_) => return vec![],
     }
+}
+
+/// What `@room` mentions everyone in a room with.
+pub const ROOM_MENTION: &str = "@room";
+
+/// Members of a room whose display name or user ID starts with `prefix`, and `@room` if it
+/// matches too.
+pub fn mention_candidates(names: &DisplayNameStore, prefix: &str) -> Vec<String> {
+    let mut list = names.complete_mention(prefix);
+
+    if prefix.starts_with('@') && ROOM_MENTION.starts_with(prefix) {
+        list.push(ROOM_MENTION.to_string());
+    }
+
+    list
+}
+
+/// The word just before the cursor, if the cursor is at its end.
+fn word_before(text: &EditRope, cursor: &Cursor) -> Option<String> {
+    if text.get_char_at_cursor(cursor).is_some_and(is_mxid_char) {
+        return None;
+    }
+
+    let offset = text.cursor_to_offset(cursor);
+    let before = text.slice(..offset).to_string();
+    let start = before
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| is_mxid_char(*c))
+        .last()
+        .map(|(i, _)| i)?;
+
+    Some(before[start..].to_string())
+}
+
+/// The `@` mention being typed just before the cursor, if there is one.
+pub fn mention_prefix(text: &EditRope, cursor: &Cursor) -> Option<String> {
+    word_before(text, cursor).filter(|word| word.starts_with('@'))
+}
+
+/// Whether the word just before the cursor is one that completion in the message bar knows how
+/// to finish: a user, room alias, room ID or Emoji shortcode.
+pub fn msgbar_completable(text: &EditRope, cursor: &Cursor) -> bool {
+    word_before(text, cursor).is_some_and(|word| word.starts_with(['@', '#', '!', ':']))
 }
 
 pub struct IambCompleter;
@@ -919,6 +963,66 @@ pub mod tests {
         let res = complete_msgbar(&text, &mut cursor, &mut store, &room_id);
         assert_eq!(res, vec!["[#room1:example.com]"]);
         assert_eq!(cursor, Cursor::new(0, 4));
+    }
+
+    #[tokio::test]
+    async fn test_complete_mentions() {
+        let store = mock_store().await;
+        let mut store = store.application;
+        let room_id = TEST_ROOM1_ID.clone();
+
+        // `@room` is offered for any prefix of it:
+        let text = EditRope::from("hey @ro");
+        let mut cursor = Cursor::new(0, 7);
+        let res = complete_msgbar(&text, &mut cursor, &mut store, &room_id);
+        assert_eq!(res, vec!["@room"]);
+        assert_eq!(cursor, Cursor::new(0, 4));
+
+        // ...alongside the members, after them:
+        let text = EditRope::from("@\n");
+        let mut cursor = Cursor::new(0, 1);
+        let res = complete_msgbar(&text, &mut cursor, &mut store, &room_id);
+        assert_eq!(res.last().map(String::as_str), Some("@room"));
+        assert!(res.contains(&"[User 2][@user2:example.com]".to_string()), "{res:?}");
+    }
+
+    #[test]
+    fn test_mention_prefix() {
+        let at_end = |text: &str| {
+            let rope = EditRope::from(text);
+            let cursor = Cursor::new(0, text.chars().count());
+            mention_prefix(&rope, &cursor)
+        };
+
+        assert_eq!(at_end("hi @"), Some("@".into()));
+        assert_eq!(at_end("hi @al"), Some("@al".into()));
+        assert_eq!(at_end("@alice:example.com"), Some("@alice:example.com".into()));
+        assert_eq!(at_end("(@al"), Some("@al".into()));
+        assert_eq!(at_end("[@al"), Some("@al".into()));
+        assert_eq!(at_end("mail me@al"), None);
+        assert_eq!(at_end("hi @al "), None);
+        assert_eq!(at_end("hi"), None);
+        assert_eq!(at_end(""), None);
+
+        // The cursor has to be at the end of the word.
+        let rope = EditRope::from("hi @alice");
+        assert_eq!(mention_prefix(&rope, &Cursor::new(0, 6)), None);
+    }
+
+    #[test]
+    fn test_msgbar_completable() {
+        let at_end = |text: &str| {
+            let rope = EditRope::from(text);
+            msgbar_completable(&rope, &Cursor::new(0, text.chars().count()))
+        };
+
+        assert!(at_end("hi @al"));
+        assert!(at_end("see #room"));
+        assert!(at_end("see !abc"));
+        assert!(at_end("nice :thumbs"));
+        assert!(!at_end("hello"));
+        assert!(!at_end("hello "));
+        assert!(!at_end(""));
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@ use modalkit::keybindings::{BindingMachine, EdgeEvent, EdgeRepeat, InputBindings
 use crate::base::{Keybindings, MATRIX_ID_WORD};
 use crate::config::Keys;
 use crate::prelude::*;
+use crate::windows::room::chat::SHIFT_TAB;
 
 pub type IambStep = InputStep<IambInfo>;
 
@@ -65,6 +66,11 @@ pub fn setup_keybindings(tunables: &TunableValues) -> Keybindings {
     ]);
     ism.add_mapping(VimMode::Insert, &cwm, &newline);
     ism.add_mapping(VimMode::Insert, &shift_enter, &newline);
+
+    // <S-Tab> picks the previous completion in the message bar, like <Tab> does the next one.
+    let shift_tab = vec![once(&"<S-Tab>".parse::<TerminalKey>().unwrap())];
+    let previous = IambStep::new().actions(vec![SHIFT_TAB.into()]);
+    ism.add_mapping(VimMode::Insert, &shift_tab, &previous);
 
     ism
 }

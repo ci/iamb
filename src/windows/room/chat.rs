@@ -17,6 +17,7 @@ use matrix_sdk::ruma::events::reaction::ReactionEventContent;
 use matrix_sdk::ruma::events::relation::Annotation;
 use matrix_sdk::ruma::events::room::message::{
     AddMentions,
+    FormattedBody,
     ForwardThread,
     MessageFormat,
     ReplyWithinThread,
@@ -34,6 +35,7 @@ use ratatui::prelude::Stylize;
 use regex::Regex;
 
 use crate::base::{DownloadFlags, EchoLocation};
+use crate::completions::{mention_candidates, mention_prefix, msgbar_completable};
 use crate::config::EncryptionIndicatorLocation;
 use crate::message::{MessageId, text_to_message, text_to_text_message_event_content};
 use crate::prelude::*;
@@ -366,7 +368,7 @@ impl ChatState {
             .and_then(|c| text_to_text_message_event_content(c, settings.tunables.default_markup));
 
         let mentions = if let Some(content) = &config.caption {
-            extract_mentions(content)
+            extract_mentions(&content.body, content.formatted.as_ref())
         } else {
             Mentions::new()
         };
@@ -414,10 +416,14 @@ impl ChatState {
 
                 let mut msg = text_to_message(msg.into(), tunables.default_markup);
 
-                let mentions = if let MessageType::Text(content) = &msg.msgtype {
-                    extract_mentions(content)
-                } else {
-                    Mentions::new()
+                let mentions = match &msg.msgtype {
+                    MessageType::Text(content) => {
+                        extract_mentions(&content.body, content.formatted.as_ref())
+                    },
+                    MessageType::Emote(content) => {
+                        extract_mentions(&content.body, content.formatted.as_ref())
+                    },
+                    _ => Mentions::new(),
                 };
                 msg = msg.add_mentions(mentions);
 
@@ -1256,10 +1262,35 @@ impl Editable<ProgramContext, ProgramStore, IambInfo> for ChatState {
         let adjusted = self.auto_toggle_focus(act, ctx);
         let act = adjusted.as_ref().unwrap_or(act);
 
+        // <Tab> in the message bar completes, when there's something to complete.
+        let completion = match tab_completion(&self.focus, &mut self.tbox, act) {
+            TabKey::Complete(completion) => Some(completion),
+            TabKey::Ignore => return Ok(None),
+            TabKey::Other | TabKey::Type => None,
+        };
+        let act = completion.as_ref().unwrap_or(act);
+
         // Send typing notice if needed.
         self.typing_notice(act, ctx, store);
 
         // And now we can finally run the editor command.
+        let res = self.run_editor_command(act, ctx, store);
+
+        if res.is_ok() {
+            mention_menu(&self.focus, &mut self.tbox, &self.room_id, act, ctx, store);
+        }
+
+        res
+    }
+}
+
+impl ChatState {
+    fn run_editor_command(
+        &mut self,
+        act: &EditorAction,
+        ctx: &ProgramContext,
+        store: &mut ProgramStore,
+    ) -> EditResult<EditInfo, IambInfo> {
         match delegate!(self, w => w.editor_command(act, ctx, store)) {
             res @ Ok(_) => res,
             Err(EditError::WrongBuffer(IambBufferId::Room(room_id, view, focus)))
@@ -1583,15 +1614,38 @@ fn open_command(open_command: Option<&Vec<String>>, target: OsString) -> IambRes
     }
 }
 
-/// Extract mentions from `https://matrix.to` html links
-fn extract_mentions(content: &TextMessageEventContent) -> Mentions {
-    let Some(formatted) = content.formatted.as_ref() else {
-        return Mentions::new();
+/// Extract the mentions in a message: users from `https://matrix.to` html links, and the whole
+/// room from `@room`.
+fn extract_mentions(body: &str, formatted: Option<&FormattedBody>) -> Mentions {
+    let html = formatted
+        .filter(|formatted| matches!(formatted.format, MessageFormat::Html))
+        .map(|formatted| formatted.body.as_str());
+
+    let mut mentions = html.map(extract_mentions_str).unwrap_or_default();
+    mentions.room = match html {
+        Some(html) => mentions_room(&html_text(html)),
+        None => mentions_room(body),
     };
-    if !matches!(formatted.format, MessageFormat::Html) {
-        return Mentions::new();
-    }
-    extract_mentions_str(formatted.body.as_str())
+    mentions
+}
+
+/// The text of an HTML message outside of code, with its tags turned into spaces.
+fn html_text(html: &str) -> String {
+    let code = Regex::new(r"(?s)<code[^>]*>.*?</code>").unwrap();
+    let tags = Regex::new(r"<[^>]*>").unwrap();
+    let text = code.replace_all(html, " ");
+    let text = tags.replace_all(&text, " ");
+
+    // Markdown escapes quotes, which may surround a mention.
+    text.replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+}
+
+/// Whether text mentions the whole room with `@room` as a word of its own.
+fn mentions_room(text: &str) -> bool {
+    // A colon only ends the word when something other than a server name follows it, so that
+    // `@room: hi` mentions the room but the user `@room:example.com` doesn't.
+    let re = Regex::new(r#"(?:^|[\s(\["'])@room(?:$|[\s.,!?;)\]"']|:(?:$|\s))"#).unwrap();
+    re.is_match(text)
 }
 
 fn extract_mentions_str(html: &str) -> Mentions {
@@ -1618,6 +1672,97 @@ fn cmd(open_command: &Vec<String>) -> Option<Command> {
         return Some(cmd);
     }
     None
+}
+
+/// What `<S-Tab>` runs in Insert mode: picking the previous completion, but without keeping a
+/// list for a single candidate, which tells it apart from `<C-P>` so that [tab_completion] can
+/// check it like `<Tab>`.
+pub const SHIFT_TAB: EditorAction = EditorAction::Complete(
+    CompletionStyle::List(MoveDir1D::Previous, false),
+    CompletionType::Auto,
+    CompletionDisplay::List,
+);
+
+/// What to do with a `<Tab>` or `<S-Tab>` pressed in the message bar.
+#[derive(Debug)]
+enum TabKey {
+    /// Not one of them, or not in the message bar: run the action as it is.
+    Other,
+    /// Pick a completion with this action instead.
+    Complete(EditorAction),
+    /// `<Tab>` with nothing to complete: type a tab.
+    Type,
+    /// `<S-Tab>` with nothing to complete: do nothing.
+    Ignore,
+}
+
+/// Turn `<Tab>` and `<S-Tab>` in the message bar into picking the next or previous completion,
+/// when a list of them is showing or the word before the cursor is a mention, room or Emoji
+/// being typed.
+fn tab_completion(
+    focus: &RoomFocus,
+    tbox: &mut TextBoxState<IambInfo>,
+    act: &EditorAction,
+) -> TabKey {
+    let (dir, otherwise) = match act {
+        EditorAction::InsertText(InsertTextAction::Type(
+            Specifier::Exact(Char::Single('\t')),
+            MoveDir1D::Previous,
+            _,
+        )) => (MoveDir1D::Next, TabKey::Type),
+        act if *act == SHIFT_TAB => (MoveDir1D::Previous, TabKey::Ignore),
+        _ => return TabKey::Other,
+    };
+
+    if !focus.is_msgbar() {
+        return TabKey::Other;
+    }
+
+    if tbox.get_completions().is_none() && !msgbar_completable(&tbox.get(), &tbox.get_cursor()) {
+        return otherwise;
+    }
+
+    let style = CompletionStyle::List(dir, true);
+
+    TabKey::Complete(EditorAction::Complete(style, CompletionType::Auto, CompletionDisplay::List))
+}
+
+/// Show the room members matching an `@` mention while it's being typed in the message bar.
+fn mention_menu(
+    focus: &RoomFocus,
+    tbox: &mut TextBoxState<IambInfo>,
+    room_id: &RoomId,
+    act: &EditorAction,
+    ctx: &ProgramContext,
+    store: &mut ProgramStore,
+) {
+    if !focus.is_msgbar() ||
+        ctx.get_insert_style().is_none() ||
+        act.is_readonly(ctx) ||
+        matches!(act, EditorAction::Complete(..)) ||
+        tbox.get_completions().is_some()
+    {
+        return;
+    }
+
+    let Some(prefix) = mention_prefix(&tbox.get(), &tbox.get_cursor()) else {
+        return;
+    };
+
+    // Rooms load only the members they've seen lately, so fetch the rest for completing.
+    store.application.need_full_members_once(room_id);
+
+    let info = store.application.rooms.get_or_default(room_id.to_owned());
+    if mention_candidates(&info.display_names, &prefix).is_empty() {
+        return;
+    }
+
+    let show = EditorAction::Complete(
+        CompletionStyle::None,
+        CompletionType::Auto,
+        CompletionDisplay::List,
+    );
+    let _ = tbox.editor_command(&show, ctx, store);
 }
 
 pub fn auto_toggle_focus(
@@ -1743,6 +1888,7 @@ mod tests {
     }
 
     use modalkit::actions::{EditAction, InsertTextAction};
+    use modalkit::editing::context::EditContextBuilder;
 
     use crate::tests::{TEST_ROOM1_ID, mock_store};
 
@@ -1788,6 +1934,146 @@ mod tests {
     }
 
     #[test]
+    fn test_extract_mentions_room() {
+        let plain = |body: &str| extract_mentions(body, None).room;
+        assert!(plain("@room please look"));
+        assert!(plain("heads up, @room."));
+        assert!(plain("(@room)"));
+        assert!(plain("@room: deploy is done"));
+        assert!(plain("ping @room:"));
+        assert!(!plain("my @roommate"));
+        assert!(!plain("mail me@room"));
+        assert!(!plain("@room:example.com"));
+
+        let html = |html: &str| {
+            let formatted = FormattedBody::html(html);
+            extract_mentions("", Some(&formatted)).room
+        };
+        assert!(html("<p>@room hi</p>"));
+        assert!(html("<p><strong>@room</strong> hi</p>"));
+        assert!(html("<p><em>say</em> &quot;@room&quot;</p>"));
+        assert!(!html("<p>type <code>@room</code> to ping</p>"));
+        assert!(!html("<pre><code>@room\n</code></pre>"));
+    }
+
+    #[test]
+    fn test_extract_mentions_users_and_room() {
+        let formatted =
+            FormattedBody::html(r#"<a href="https://matrix.to/#/@a:example.com">A</a> and @room"#);
+        let mentions = extract_mentions("A and @room", Some(&formatted));
+        assert!(mentions.room);
+        assert_eq!(mentions.user_ids.iter().map(ToString::to_string).collect::<Vec<_>>(), vec![
+            "@a:example.com"
+        ]);
+    }
+
+    /// A message bar for the test room, holding `text` with the cursor at its end.
+    fn msgbar(store: &mut ProgramStore, text: &str) -> TextBoxState<IambInfo> {
+        let id = IambBufferId::Room(TEST_ROOM1_ID.clone(), RoomView::Main, RoomFocus::MessageBar);
+        let ebuf = store.load_buffer(id);
+        let mut tbox = TextBoxState::new(ebuf);
+        tbox.reset();
+        let act = EditorAction::InsertText(InsertTextAction::Transcribe(
+            text.into(),
+            MoveDir1D::Previous,
+            1.into(),
+        ));
+        tbox.editor_command(&act, &insert_ctx(), store).unwrap();
+        tbox
+    }
+
+    fn insert_ctx() -> ProgramContext {
+        EditContextBuilder::default()
+            .insert_style(Some(InsertStyle::Insert))
+            .build()
+    }
+
+    fn typed(c: char) -> EditorAction {
+        EditorAction::InsertText(InsertTextAction::Type(
+            Char::from(c).into(),
+            MoveDir1D::Previous,
+            1.into(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn test_mention_menu() {
+        let mut store = mock_store().await;
+        store.completer = Box::new(crate::completions::IambCompleter);
+        let ctx = insert_ctx();
+        let room_id = TEST_ROOM1_ID.clone();
+        let focus = RoomFocus::MessageBar;
+
+        // Typing an `@` mention shows the matching members, and asks for the full member list.
+        let mut tbox = msgbar(&mut store, "hi @user2");
+        mention_menu(&focus, &mut tbox, &room_id, &typed('2'), &ctx, &mut store);
+        let list = tbox.get_completions().expect("mention menu");
+        assert_eq!(list.candidates.as_slice(), ["[User 2][@user2:example.com]"]);
+        assert_eq!(list.display, CompletionDisplay::List);
+        assert_eq!(list.selected, None);
+        assert_eq!(tbox.get().to_string(), "hi @user2\n");
+        let needs = store.application.need_load.full_members_needs().collect::<Vec<_>>();
+        assert_eq!(needs, vec![room_id.clone()]);
+
+        // <Tab> then picks it.
+        let TabKey::Complete(tab) = tab_completion(&focus, &mut tbox, &typed('\t')) else {
+            panic!("tab should complete");
+        };
+        tbox.editor_command(&tab, &ctx, &mut store).unwrap();
+        assert_eq!(tbox.get().to_string(), "hi [User 2][@user2:example.com]\n");
+
+        // `@room` is offered too.
+        let mut tbox = msgbar(&mut store, "hey @ro");
+        mention_menu(&focus, &mut tbox, &room_id, &typed('o'), &ctx, &mut store);
+        let list = tbox.get_completions().expect("mention menu");
+        assert_eq!(list.candidates.as_slice(), ["@room"]);
+
+        // Nothing shows for words that aren't mentions, nor outside of Insert mode.
+        let mut tbox = msgbar(&mut store, "mail me@user2");
+        mention_menu(&focus, &mut tbox, &room_id, &typed('2'), &ctx, &mut store);
+        assert!(tbox.get_completions().is_none());
+
+        let mut tbox = msgbar(&mut store, "hi @user2");
+        let normal = ProgramContext::default();
+        mention_menu(&focus, &mut tbox, &room_id, &typed('2'), &normal, &mut store);
+        assert!(tbox.get_completions().is_none());
+
+        // Nor when no member matches.
+        let mut tbox = msgbar(&mut store, "hi @nobody");
+        mention_menu(&focus, &mut tbox, &room_id, &typed('y'), &ctx, &mut store);
+        assert!(tbox.get_completions().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_tab_completion() {
+        let mut store = mock_store().await;
+        let focus = RoomFocus::MessageBar;
+
+        // <Tab> after a plain word types a tab, and <S-Tab> does nothing.
+        let mut tbox = msgbar(&mut store, "hello");
+        let res = tab_completion(&focus, &mut tbox, &typed('\t'));
+        assert!(matches!(res, TabKey::Type), "{res:?}");
+        let res = tab_completion(&focus, &mut tbox, &SHIFT_TAB);
+        assert!(matches!(res, TabKey::Ignore), "{res:?}");
+
+        // After a mention, room or Emoji being typed, they complete.
+        for text in ["hi @us", "see #ro", "see !ro", "nice :thu"] {
+            let mut tbox = msgbar(&mut store, text);
+            let res = tab_completion(&focus, &mut tbox, &typed('\t'));
+            assert!(matches!(res, TabKey::Complete(_)), "{text}: {res:?}");
+            let res = tab_completion(&focus, &mut tbox, &SHIFT_TAB);
+            assert!(matches!(res, TabKey::Complete(_)), "{text}: {res:?}");
+        }
+
+        // Other keys, and the scrollback, are left alone.
+        let mut tbox = msgbar(&mut store, "hi @us");
+        let res = tab_completion(&focus, &mut tbox, &typed('x'));
+        assert!(matches!(res, TabKey::Other), "{res:?}");
+        let res = tab_completion(&RoomFocus::Scrollback, &mut tbox, &typed('\t'));
+        assert!(matches!(res, TabKey::Other), "{res:?}");
+    }
+
+    #[test]
     fn test_extract_mentions_multiple_dedupe() {
         let res = mentions_in(
             r#"<a href="https://matrix.to/#/@a:example.com">a</a> and
@@ -1825,7 +2111,7 @@ mod tests {
         let plain = TextMessageEventContent::plain(
             r#"<a href="https://matrix.to/#/@user:example.com">user</a>"#,
         );
-        assert!(extract_mentions(&plain).user_ids.is_empty());
+        assert!(extract_mentions(&plain.body, plain.formatted.as_ref()).user_ids.is_empty());
 
         // Links to things other than users aren't mentions:
         let room = r#"<a href="https://matrix.to/#/#room:example.com">room</a>"#;

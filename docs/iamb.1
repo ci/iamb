@@ -564,6 +564,43 @@ Close all but one tab.
 Go to the preview tab.
 .El
 
+.Sh "MENTIONS AND COMPLETION"
+Typing
+.Sy "@"
+in the message bar lists the room's members whose display name or user ID starts with what
+follows it, along with
+.Sy "@room" .
+.Sy "<Tab>"
+and
+.Sy "<S-Tab>" ,
+or
+.Sy "<C-N>"
+and
+.Sy "<C-P>" ,
+pick one, and typing on keeps it.
+A member is written as a Markdown reference link, like
+.Dq [Alice][@alice:example.com] ,
+which is sent as a link to the user that also mentions them, so their client notifies them.
+This only works for messages sent as Markdown, which is the default;
+with
+.Sy "/plaintext" ,
+.Sy "/html" ,
+or another
+.Sy default_markup ,
+it goes out as typed and notifies no one.
+.Sy "@room"
+notifies everyone in the room, when the room's power levels allow you to.
+A name typed as plain text, without completing it, doesn't notify anyone.
+.Pp
+.Sy "<Tab>"
+also completes room aliases after
+.Sy "#" ,
+room IDs after
+.Sy "!"
+and Emoji shortcodes after
+.Sy ":" .
+Elsewhere it types a tab.
+
 .Sh "SLASH COMMANDS"
 .Bl -tag -width Ds
 .It Sy "/markdown" , Sy "/md"

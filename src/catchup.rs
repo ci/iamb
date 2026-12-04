@@ -119,7 +119,8 @@ impl ReadPoint {
             .iter()
             .filter_map(|thread| info.user_receipts.get(thread)?.get(user_id))
             .filter_map(|event_id| info.get_message_key(event_id));
-        let sdk = sdk_receipt.and_then(|event_id| info.get_message_key(event_id));
+        // Other clients also mark events as read that we don't show, like redactions.
+        let sdk = sdk_receipt.and_then(|event_id| info.get_read_key(event_id));
 
         let newest = local.chain(sdk).chain(pending).max();
 
@@ -363,6 +364,18 @@ mod tests {
         let reaction = event_id!("$reaction:example.com");
         info.keys.insert(reaction.to_owned(), EventLocation::Reaction(ev1.clone()));
         assert_eq!(ReadPoint::new(&info, Some(reaction), None, user_id), ReadPoint::Unknown);
+
+        // A receipt on an event that's been seen but isn't shown, like a redaction, is placed
+        // where that event would sort, rather than looked for in older history.
+        let hidden = event_id!("$hidden:example.com");
+        info.insert_unshown(hidden.to_owned(), key1.ts.0);
+        let ReadPoint::Loaded(read) = ReadPoint::new(&info, Some(hidden), None, user_id) else {
+            panic!("the read point should be known");
+        };
+        assert_eq!(read.ts, key1.ts);
+        // An event that's shown doesn't count as unshown.
+        info.insert_unshown(ev2.clone(), key1.ts.0);
+        assert_eq!(info.get_read_key(&ev2), Some(&key2));
 
         info.set_receipt(ReceiptThread::Main, user_id.to_owned(), ev2.clone());
         assert_eq!(

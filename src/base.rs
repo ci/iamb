@@ -76,7 +76,7 @@ pub const MATRIX_ID_WORD: WordStyle = WordStyle::CharSet(is_mxid_char);
 /// Technically "[" and "]" should be here since IPv6 addresses are allowed
 /// in the server name, but in practice that should be uncommon, and people
 /// can just use `gf` and friends in Visual mode instead.
-fn is_mxid_char(c: char) -> bool {
+pub fn is_mxid_char(c: char) -> bool {
     return c >= 'a' && c <= 'z' ||
         c >= 'A' && c <= 'Z' ||
         c >= '0' && c <= '9' ||

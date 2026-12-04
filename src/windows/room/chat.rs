@@ -1629,11 +1629,14 @@ fn extract_mentions(body: &str, formatted: Option<&FormattedBody>) -> Mentions {
     mentions
 }
 
-/// The text of an HTML message outside of code, with its tags turned into spaces.
+/// The text of an HTML message outside of code and links, with its tags turned into spaces.
+///
+/// Link text is left out since a completed mention shows the member's display name, which
+/// they choose, and could be `@room`.
 fn html_text(html: &str) -> String {
-    let code = Regex::new(r"(?s)<code[^>]*>.*?</code>").unwrap();
+    let skipped = Regex::new(r"(?s)<code[^>]*>.*?</code>|<a[\s>].*?</a>").unwrap();
     let tags = Regex::new(r"<[^>]*>").unwrap();
-    let text = code.replace_all(html, " ");
+    let text = skipped.replace_all(html, " ");
     let text = tags.replace_all(&text, " ");
 
     // Markdown escapes quotes, which may surround a mention.
@@ -1952,6 +1955,9 @@ mod tests {
         assert!(html("<p>@room hi</p>"));
         assert!(html("<p><strong>@room</strong> hi</p>"));
         assert!(html("<p><em>say</em> &quot;@room&quot;</p>"));
+        assert!(!html(r#"<p>hi <a href="https://matrix.to/#/@x:example.com">@room</a></p>"#));
+        assert!(!html(r#"<p><a href="https://matrix.to/#/@x:example.com">Bob (@room)</a></p>"#));
+        assert!(html(r#"<p><a href="https://example.com">site</a> @room</p>"#));
         assert!(!html("<p>type <code>@room</code> to ping</p>"));
         assert!(!html("<pre><code>@room\n</code></pre>"));
     }

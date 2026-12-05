@@ -165,7 +165,7 @@ pub async fn bookmark_command(
 ) -> IambResult<EditInfo> {
     let room = store.application.get_joined_room(&room_id).ok_or(IambError::NotJoined)?;
 
-    let user_id = &store.application.settings.profile.user_id;
+    let user_id = &store.application.settings.user_id;
     let mut content = fetch_content(&room, user_id).await?;
 
     let is_new = !content.bookmarks.contains_key(&event_id);
@@ -271,7 +271,10 @@ async fn mirror(
         .and_then(|info| info.name.clone())
         .unwrap_or_else(|| room.room_id().to_string());
     let sender = msg
-        .map(|msg| settings.get_user_span_maybe(&msg.sender, info).content.into_owned())
+        .map(|msg| {
+            let name = info.and_then(|info| info.display_names.get(&msg.sender));
+            settings.get_user_span(&msg.sender, name).content.into_owned()
+        })
         .unwrap_or_default();
 
     let text = mirror_text(&title, &sender, body.as_deref(), note, room.room_id(), event_id);

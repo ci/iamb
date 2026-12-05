@@ -204,7 +204,10 @@ fn setup_screen(
     if let Some((id, via)) = initial_room {
         match resolve_mxid(store, id, via) {
             Ok((id, event_id)) => {
-                return Ok(ScreenState::new(IambWindow::open_at(id, event_id, store)?, cmd));
+                return Ok(ScreenState::new(
+                    IambWindow::open_at(id, event_id, OpenFlags::NONE, store)?,
+                    cmd,
+                ));
             },
             Err(err) => {
                 store.application.draw_error = Some(format!("layout restore: {err}"));
@@ -241,8 +244,8 @@ fn setup_screen(
     let win = settings
         .tunables
         .default_room
-        .and_then(|room| IambWindow::find(room, store).ok())
-        .or_else(|| IambWindow::open(IambId::Welcome, store).ok())
+        .and_then(|room| IambWindow::find(room, OpenFlags::NONE, store).ok())
+        .or_else(|| IambWindow::open(IambId::Welcome, OpenFlags::NONE, store).ok())
         .unwrap();
 
     return Ok(ScreenState::new(win, cmd));
@@ -514,7 +517,7 @@ impl Application {
                         // Switch to the right window.
                         if let Some(winid) = content.to_window() {
                             let open = OpenTarget::Application(winid);
-                            let open = WindowAction::Switch(open);
+                            let open = WindowAction::Switch(open, OpenFlags::NONE);
                             let _ = self.screen.window_command(&open, &ctx, store)?;
 
                             // Run command again.
@@ -613,7 +616,11 @@ impl Application {
                     return Err(UIError::Failure(err.to_string()));
                 };
 
-                store.application.settings.theme = Arc::new(theme.clone().values());
+                self.dirty = true;
+                self.theme = Arc::new(theme.clone().values());
+                store.application.settings.theme = self.theme.clone();
+                self.screen.clear_message();
+
                 None
             },
             IambAction::ClearUnreads => {
@@ -721,7 +728,7 @@ impl Application {
                     // Opening it by name finds the room, and jumps to the message it links to
                     // once the room is open.
                     let target = OpenTarget::Name(url);
-                    let action = WindowAction::Switch(target);
+                    let action = WindowAction::Switch(target, OpenFlags::NONE);
 
                     self.action_prepend(vec![(action.into(), ctx)]);
                     None
@@ -762,7 +769,7 @@ impl Application {
                 let room_id = create_room(client, alias, vis, flags).await?;
                 let room = IambId::Room(room_id.into(), RoomView::Main);
                 let target = OpenTarget::Application(room);
-                let action = WindowAction::Switch(target);
+                let action = WindowAction::Switch(target, OpenFlags::NONE);
 
                 Ok(vec![(action.into(), ctx)])
             },
@@ -926,7 +933,7 @@ impl Application {
             },
             HomeserverAction::ProfileFieldShow(field) => {
                 let client = &store.application.worker.client;
-                let user_id = store.application.settings.profile.user_id.clone();
+                let user_id = store.application.settings.user_id.clone();
                 let account = client.account();
                 let value = account
                     .fetch_profile_field_of(user_id, field.clone())
@@ -1049,6 +1056,7 @@ impl Application {
 
         let store = self.store.clone();
 
+        tracing::info!("starting main loop");
         while self.screen.tabs() != 0 {
             let key = self.step().await?;
 
@@ -1185,9 +1193,17 @@ async fn login_normal(
     settings: &ApplicationSettings,
     store: &AsyncProgramStore,
 ) -> IambResult<()> {
-    println!("* Logging in for {}...", settings.profile.user_id);
+    println!("* Logging in for {}...", settings.user_id);
     login(worker, settings).await?;
     println!("* Syncing...");
+
+    // Only subscribe after the encryption session has been restored.
+    worker
+        .client
+        .event_cache()
+        .subscribe()
+        .expect("Failed to start event cache");
+
     worker.spawn_sync()?;
     worker.setup_persistent_tokens();
     worker::do_first_sync(&worker.client, store)
@@ -1206,10 +1222,12 @@ async fn run(
     settings.probe_enhanced_keys();
 
     // Set up client state.
+    tracing::info!("setting up client");
     create_dir_all(settings.sqlite_dir.as_path())?;
     let client = worker::create_client(&settings).await;
 
     // Set up the async worker thread and global store.
+    tracing::debug!("setting up worker");
     let worker = ClientWorker::spawn(client.clone(), settings.clone()).await;
     let store = ChatStore::new(worker.clone(), settings.clone())?;
     let mut store = Store::new(store);
@@ -1220,9 +1238,11 @@ async fn run(
         store.registers.set_default_register(r.clone());
     }
 
+    tracing::debug!("initializing worker");
     let store = Arc::new(AsyncMutex::new(store));
     worker.init(store.clone());
 
+    tracing::info!("logging in");
     let res = login_normal(&worker, &settings, &store).await;
 
     match res {
@@ -1240,6 +1260,7 @@ async fn run(
         Ok(()) => (),
     }
 
+    tracing::debug!("setting up tty");
     // Set up the terminal for drawing, and cleanup properly on panics.
     setup_tty(&settings)?;
 
@@ -1253,6 +1274,7 @@ async fn run(
     }));
 
     // And finally, start running the terminal UI.
+    tracing::debug!("creating application");
     let mut application = Application::new(settings, store, initial_room)
         .await
         .inspect_err(|_| restore_tty(enable_enhanced_keys, enable_mouse))?;

@@ -4,9 +4,22 @@ use ratatui_image::sliced::{SignedPosition, SlicedImage};
 
 use crate::prelude::*;
 use crate::preview::ImageStatus;
-use crate::util::space;
+use crate::util::{space, take_width_grapheme};
 use crate::windows::room::chat;
-use crate::windows::selected_style;
+
+fn contains_reaction(
+    info: &RoomInfo,
+    key: &str,
+    message_id: &MessageId,
+    settings: &ApplicationSettings,
+) -> bool {
+    message_id
+        .as_origin()
+        .and_then(|event_id| info.reactions.get(event_id))
+        .is_some_and(|reacts| {
+            reacts.values().any(|(k, user, _)| user == &settings.user_id && k == key)
+        })
+}
 
 /// State needed for rendering [MessageWidget].
 pub(crate) struct MessageState {
@@ -68,7 +81,6 @@ impl MessageState {
 
         match act {
             MessageAction::Download(filename, flags) => {
-                let msg = info.get_message_mut(&self.id()).unwrap();
                 chat::msg_download(
                     ctx,
                     &store.application.worker.client,
@@ -100,9 +112,13 @@ impl MessageState {
                     let msg = "Selected message is not a reply";
                     return Err(UIError::Failure(msg.into()));
                 };
-                let act = Action::Window(WindowAction::Switch(OpenTarget::Application(
-                    IambId::Room(self.room_id().to_owned().into(), RoomView::Message(reply.into())),
-                )));
+                let act = Action::Window(WindowAction::Switch(
+                    OpenTarget::Application(IambId::Room(
+                        self.room_id().to_owned().into(),
+                        RoomView::Message(reply.into()),
+                    )),
+                    OpenFlags::NONE,
+                ));
 
                 Ok(vec![(act, ctx)])
             },
@@ -258,16 +274,15 @@ impl StatefulWidget for MessageWidget<'_> {
 
         // load image previews
         {
-            if let Some(source) = msg.image_preview() {
-                previews.load(source, PreviewKind::Message, worker);
-            }
-            let reply = msg
+            let sources = msg
                 .reply_to()
                 .or_else(|| msg.thread_root())
                 .and_then(|e| info.get_event(&e))
-                .and_then(|msg| msg.image_preview());
-            if let Some(source) = reply {
-                previews.load(source, PreviewKind::Message, worker);
+                .into_iter()
+                .chain(std::iter::once(msg))
+                .flat_map(|msg| msg.image_previews());
+            for (source, kind) in sources {
+                previews.load(source, kind, worker);
             }
             let reactions =
                 msg.event.event_id().and_then(|event_id| info.reactions.get(event_id)).map(
@@ -275,12 +290,12 @@ impl StatefulWidget for MessageWidget<'_> {
                 );
             if let Some(reactions) = reactions {
                 for source in reactions {
-                    previews.load(source, PreviewKind::Reaction, worker);
+                    previews.load(source, PreviewKind::Emoji, worker);
                 }
             }
         }
 
-        let (_, msg_previews) = msg.show_with_preview(
+        let (_, mut msg_previews) = msg.show_with_preview(
             // use self as prev to suppress user and date preview
             Some(msg),
             false,
@@ -289,6 +304,8 @@ impl StatefulWidget for MessageWidget<'_> {
             settings,
             previews,
         );
+        // Add offset for header line
+        msg_previews.iter_mut().for_each(|(_, _, msg_y)| *msg_y += 1);
 
         // message
         let mut items = vec![
@@ -323,7 +340,7 @@ impl StatefulWidget for MessageWidget<'_> {
 
                 let proto = match source
                     .as_ref()
-                    .and_then(|source| previews.get(source, PreviewKind::Reaction))
+                    .and_then(|source| previews.get(source, PreviewKind::Emoji))
                 {
                     Some(ImageStatus::Loaded(backend)) => Some(Some(backend)),
                     // Use empty space as placeholder
@@ -357,6 +374,12 @@ impl StatefulWidget for MessageWidget<'_> {
                 }
 
                 let section = Cow::from(content);
+                items.push(MessageInfoItem::Reaction(
+                    section.clone(),
+                    key.to_string(),
+                    state.room_id().to_owned(),
+                    state.id(),
+                ));
                 items.extend(users.into_iter().map(|user_id| {
                     MessageInfoItem::User(
                         section.clone(),
@@ -457,6 +480,9 @@ pub(crate) enum MessageInfoItem {
     /// The message itself
     Message(OwnedRoomId, MessageId),
 
+    /// The line to interactively un-/react
+    Reaction(Cow<'static, str>, String, OwnedRoomId, MessageId),
+
     User(Cow<'static, str>, OwnedRoomId, OwnedUserId),
     Link(char, Url),
 }
@@ -473,6 +499,7 @@ impl Display for MessageInfoItem {
                 write!(f, "{user_id}")
             },
             MessageInfoItem::Link(_, url) => write!(f, "{url}"),
+            MessageInfoItem::Reaction(_, key, ..) => write!(f, "{key}"),
         }
     }
 }
@@ -486,39 +513,47 @@ impl ListItem<IambInfo> for MessageInfoItem {
         viewctx: &ViewportContext<ListCursor>,
         store: &'a ProgramStore,
     ) -> Text<'a> {
-        let style = store.application.settings.theme.timeline.default;
-        let style = selected_style(selected, style);
+        let theme = &store.application.settings.theme;
+        let style = theme.timeline.default;
+        let style = theme.selected(style, selected);
+
         match self {
             MessageInfoItem::Header(room_id, user_id, timestamp) => {
                 let info = store.application.rooms.get(room_id);
                 let settings = &store.application.settings;
                 let width = viewctx.get_width();
 
-                let Span { content: mut user, style: user_style } =
-                    settings.get_user_span_maybe(user_id, info);
+                let Span { content: mut user, style: user_style } = settings
+                    .get_user_span(user_id, info.and_then(|info| info.display_names.get(user_id)));
 
                 let mut date = timestamp.as_datetime().format("%T %A, %B %d %Y").to_string();
 
                 // truncate if needed
-                if user.len() > width {
+                let mut user_width = UnicodeWidthStr::width(user.as_ref());
+                if user_width > width {
                     date.clear();
-                    let user = user.to_mut();
-                    std::mem::drop(user.drain(width.saturating_sub(2)..));
+                    let keep = width.saturating_sub(2);
+                    let ((head, head_width), _) =
+                        take_width_grapheme(Cow::Borrowed(user.as_ref()), keep);
+                    let mut head = head.into_owned();
+                    user_width = head_width;
                     if width >= 2 {
-                        user.push_str("..");
+                        head.push_str("..");
+                        user_width += 2;
                     }
-                } else if user.len() + date.len() >= width {
-                    let date_width = width.saturating_sub(user.len() + 2);
+                    user = Cow::Owned(head);
+                } else if user_width + date.len() >= width {
+                    let date_width = width.saturating_sub(user_width + 2);
                     std::mem::drop(date.drain(..date.len().saturating_sub(date_width)));
                     if date_width >= 2 {
                         date.insert_str(0, "..");
                     }
                 }
 
-                let padding = width - user.len() - date.len();
-                let date_style = store.application.settings.theme.timeline.date;
+                let padding = width - user_width - date.len();
+                let date_style = theme.timeline.date;
 
-                let line = Span::styled(user, style.patch(user_style)) +
+                let line = Span::styled(user, theme.selected(user_style, selected)) +
                     Span::raw(space(padding)) +
                     Span::styled(date, date_style);
                 line.into()
@@ -544,13 +579,28 @@ impl ListItem<IambInfo> for MessageInfoItem {
             // XXX: show reaction time
             MessageInfoItem::User(_, room_id, user_id) => {
                 let info = store.application.rooms.get(room_id);
-                let user = store.application.settings.get_user_span_maybe(user_id, info);
-                let user_span = Span::styled(user.content.into_owned(), style.patch(user.style));
+                let user = store
+                    .application
+                    .settings
+                    .get_user_span(user_id, info.and_then(|info| info.display_names.get(user_id)));
+                let user_span =
+                    Span::styled(user.content.into_owned(), theme.selected(user.style, selected));
 
                 Text::from(Span::raw("- ") + user_span)
             },
             MessageInfoItem::Link(c, url) => {
                 Text::from(Span::styled(format!("[{c}] {url}"), style.bold()))
+            },
+            MessageInfoItem::Reaction(_, key, room_id, message_id) => {
+                let Some(info) = store.application.rooms.get(room_id) else {
+                    return Span::styled("Loading room...", style.fg(Color::Gray)).into();
+                };
+
+                if contains_reaction(info, key, message_id, &store.application.settings) {
+                    Text::from(Span::styled(format!("Press Enter to unreact with '{key}'"), style))
+                } else {
+                    Text::from(Span::styled(format!("Press Enter to react with '{key}'"), style))
+                }
             },
         }
     }
@@ -565,6 +615,7 @@ impl ListItem<IambInfo> for MessageInfoItem {
                 Some(user_id.to_string())
             },
             MessageInfoItem::Link(.., url) => Some(url.to_string()),
+            MessageInfoItem::Reaction(_, key, ..) => Some(key.to_string()),
         }
     }
 
@@ -573,6 +624,7 @@ impl ListItem<IambInfo> for MessageInfoItem {
             MessageInfoItem::Header(..) | MessageInfoItem::Message(..) => None,
             MessageInfoItem::User(section, ..) => Some(section),
             MessageInfoItem::Link(..) => Some(&Cow::Borrowed("Links:")),
+            MessageInfoItem::Reaction(section, ..) => Some(section),
         }
     }
 }
@@ -582,7 +634,7 @@ impl Promptable<ProgramContext, ProgramStore, IambInfo> for MessageInfoItem {
         &mut self,
         act: &PromptAction,
         ctx: &ProgramContext,
-        _: &mut ProgramStore,
+        store: &mut ProgramStore,
     ) -> EditResult<Vec<(ProgramAction, ProgramContext)>, IambInfo> {
         match act {
             PromptAction::Submit => {
@@ -593,7 +645,8 @@ impl Promptable<ProgramContext, ProgramStore, IambInfo> for MessageInfoItem {
                             room_id.to_owned().into(),
                             RoomView::Thread(event_id.to_owned()),
                         );
-                        let open = WindowAction::Switch(OpenTarget::Application(id));
+                        let open =
+                            WindowAction::Switch(OpenTarget::Application(id), OpenFlags::NONE);
                         Ok(vec![(open.into(), ctx.clone())])
                     },
                     MessageInfoItem::Message(_, MessageId::Local(_)) => {
@@ -608,6 +661,27 @@ impl Promptable<ProgramContext, ProgramStore, IambInfo> for MessageInfoItem {
                     },
                     MessageInfoItem::Link(_, url) => {
                         let act = IambAction::OpenLink(url.to_string());
+                        Ok(vec![(act.into(), ctx.clone())])
+                    },
+                    MessageInfoItem::Reaction(_, key, room_id, message_id) => {
+                        let Some(info) = store.application.rooms.get(room_id) else {
+                            let msg = "Room not loaded.";
+                            let err = EditError::Failure(msg.into());
+
+                            return Err(err);
+                        };
+
+                        let act = if contains_reaction(
+                            info,
+                            key,
+                            message_id,
+                            &store.application.settings,
+                        ) {
+                            MessageAction::Unreact(Some(key.to_string()), true)
+                        } else {
+                            MessageAction::React(Some(key.to_string()), true)
+                        };
+                        let act: IambAction = act.into();
                         Ok(vec![(act.into(), ctx.clone())])
                     },
                 }
@@ -629,6 +703,7 @@ impl Promptable<ProgramContext, ProgramStore, IambInfo> for MessageInfoItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::UserDisplayStyle;
     use crate::tests::*;
 
     #[tokio::test]
@@ -666,5 +741,37 @@ mod tests {
         viewctx.dimensions.0 = user_id.as_str().len() + 2 + 4;
         let text = item.show(false, &viewctx, &store);
         assert_eq!(text.width(), viewctx.get_width());
+    }
+
+    #[tokio::test]
+    async fn test_message_header_truncate_multibyte_name() {
+        let mut store = mock_store().await;
+        let room_id = TEST_ROOM1_ID.clone();
+        let user_id = TEST_USER1.clone();
+        let msg_key = MSG1_KEY.clone();
+
+        store.application.settings.tunables.username_display = UserDisplayStyle::DisplayName;
+
+        let item = MessageInfoItem::Header(room_id.clone(), user_id.clone(), msg_key.ts);
+
+        let mut viewctx = ViewportContext::new();
+        viewctx.dimensions.1 = 10;
+
+        // Names whose byte offsets don't line up with their display columns.
+        let names = [
+            "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}",
+            "\u{4e16}\u{754c}\u{4e16}\u{754c}\u{4e16}\u{754c}",
+        ];
+
+        for name in names {
+            let room = store.application.rooms.get_mut(&room_id).unwrap();
+            room.display_names.set(user_id.clone(), Some(name.into()), true);
+
+            for width in 0..20 {
+                viewctx.dimensions.0 = width;
+                let text = item.show(false, &viewctx, &store);
+                assert_eq!(text.width(), viewctx.get_width());
+            }
+        }
     }
 }

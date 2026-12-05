@@ -210,7 +210,7 @@ impl Promptable<ProgramContext, ProgramStore, IambInfo> for CatchUpItem {
             },
             PromptAction::Submit => {
                 let room = IambId::Room(self.room_id.clone().into(), RoomView::Main);
-                let open = WindowAction::Switch(OpenTarget::Application(room));
+                let open = WindowAction::Switch(OpenTarget::Application(room), OpenFlags::NONE);
                 let jump = IambAction::from(TimelineAction::GotoEvent(self.event_id.clone()));
 
                 Ok(vec![(open.into(), ctx.clone()), (jump.into(), ctx.clone())])
@@ -400,7 +400,7 @@ impl CatchUpFeed {
             catchup_collapsed,
             ..
         } = store;
-        let user_id = &settings.profile.user_id;
+        let user_id = &settings.user_id;
         let mut items = vec![];
 
         let fetch_replies =
@@ -1149,7 +1149,7 @@ pub(crate) mod tests {
         let res = win.message_command(react.clone(), ctx.clone(), &mut store).await;
         assert!(matches!(res, Err(UIError::Failure(msg)) if msg.contains("no reactions yet")));
 
-        let me = store.application.settings.profile.user_id.clone();
+        let me = store.application.settings.user_id.clone();
         let info = store.application.rooms.get_or_default(TEST_ROOM1_ID.clone());
         let reactions = info.reactions.entry(MSG1_EVID.clone()).or_default();
         let mine = (String::from("👍"), me, None);
@@ -1208,7 +1208,7 @@ pub(crate) mod tests {
         let expected =
             IambId::Room(TEST_ROOM1_ID.clone().into(), RoomView::Message(MSG1_EVID.clone().into()));
         assert!(
-            matches!(&acts[..], [(Action::Window(WindowAction::Switch(OpenTarget::Application(id))), _)] if *id == expected),
+            matches!(&acts[..], [(Action::Window(WindowAction::Switch(OpenTarget::Application(id), _)), _)] if *id == expected),
             "{acts:?}"
         );
     }

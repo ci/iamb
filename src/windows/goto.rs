@@ -12,7 +12,6 @@ use super::{
     append_tags,
     room_fields_cmp,
     room_prompt,
-    selected_style,
 };
 use crate::prelude::*;
 
@@ -109,8 +108,9 @@ impl ListItem<IambInfo> for GotoItem {
         match &self.target {
             GotoTarget::Room(room) => room.show_matched(selected, viewctx, store, &self.matched),
             GotoTarget::View(name, command) => {
-                let theme = &store.application.settings.theme.rooms;
-                let name_style = selected_style(selected, theme.default);
+                let theme = &store.application.settings.theme;
+                let name_style = theme.selected(theme.rooms.default, selected);
+                let theme = &theme.rooms;
                 let tags_style = if selected { name_style } else { theme.labels };
 
                 let mut spans = vec![Span::styled("    ", theme.default)];
@@ -150,7 +150,8 @@ impl Promptable<ProgramContext, ProgramStore, IambInfo> for GotoItem {
                     return Err(EditError::Failure(msg.into()));
                 }
 
-                let open = WindowAction::Switch(OpenTarget::Application(self.id()));
+                let open =
+                    WindowAction::Switch(OpenTarget::Application(self.id()), OpenFlags::NONE);
                 vec![(open.into(), ctx.clone())]
             },
         };
@@ -706,7 +707,11 @@ mod tests {
         let acts = win.prompt(&PromptAction::Submit, &ctx, &mut store).unwrap();
         let acts = acts.into_iter().map(|(act, _)| act).collect::<Vec<_>>();
         assert_eq!(acts, vec![
-            WindowAction::Switch(OpenTarget::Application(IambId::ProfileChangeList)).into(),
+            WindowAction::Switch(
+                OpenTarget::Application(IambId::ProfileChangeList),
+                OpenFlags::NONE
+            )
+            .into(),
             MacroAction::Run("<Esc>".into(), Count::Exact(1)).into(),
         ]);
 

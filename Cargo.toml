@@ -1,6 +1,6 @@
 [package]
 name = "iamb"
-version = "0.0.13-alpha.1"
+version = "0.14.0-alpha.1"
 edition = "2024"
 authors = ["Ulyssa <git@ulyssa.dev>"]
 repository = "https://github.com/ulyssa/iamb"
@@ -33,12 +33,13 @@ features = ["build"]
 anyhow = "1.0"
 bitflags = "2.3"
 chrono = "0.4"
-clap = {version = "^4.6", features = ["derive"]}
+clap = { version = "^4.6", features = ["derive", "string"] }
 clap_complete = "^4.6"
 css-color-parser = "0.1.2"
 dirs = "7.0"
 edit = "0.1.4"
 emojis = "0.9"
+palette = "0.7.7"
 feruca = "0.12"
 futures = "0.3"
 gethostname = "1.1"
@@ -55,7 +56,7 @@ mime = "0.3.16"
 mime_guess = "2.0.4"
 nom = "8.0"
 open = "5.0.0"
-ratatui = { version = "0.30.2", features = ["serde"] }
+ratatui = { version = "0.30.2", features = ["palette", "serde"] }
 regex = "1.5"
 rpassword = "7.2"
 serde = "1.0"
@@ -84,13 +85,13 @@ version = "4.12"
 optional = true
 
 [dependencies.modalkit]
-version = "0.0.31"
+version = "0.0.32"
 default-features = false
 #git = "https://github.com/ulyssa/modalkit"
 #rev = "31158b7b759ef6f4b3c0d56305fa8a68365d8a96"
 
 [dependencies.modalkit-ratatui]
-version = "0.0.31"
+version = "0.0.32"
 #git = "https://github.com/ulyssa/modalkit"
 #rev = "31158b7b759ef6f4b3c0d56305fa8a68365d8a96"
 
@@ -148,7 +149,7 @@ assets = [
 ]
 
 [package.metadata.generate-rpm]
-version = "0.0.13_alpha.1"
+version = "0.14.0_alpha.1"
 assets = [
     # Binary:
     { source = "target/release/iamb", dest = "/usr/bin/iamb", mode = "755" },
@@ -163,4 +164,22 @@ assets = [
     { source = "config.full.toml", dest = "/usr/share/iamb/config.full.toml", mode = "644"},
     { source = "docs/iamb.svg", dest = "/usr/share/icons/hicolor/scalable/apps/iamb.svg", mode = "644"},
     { source = "docs/iamb.metainfo.xml", dest = "/usr/share/metainfo/iamb.metainfo.xml", mode = "644"},
+]
+
+[package.metadata.tar]
+format = "tar.gz"
+assets = [
+    # License:
+    { source = "LICENSE", dest = "LICENSE", mode = "644" },
+    # Manual pages:
+    { source = "docs/iamb.1", dest = "docs/iamb.1", mode = "644" },
+    { source = "docs/iamb.5", dest = "docs/iamb.5", mode = "644" },
+    # Packaged themes:
+    { source = "themes/*.toml", dest = "themes/", mode = "644" },
+    # Other assets:
+    { source = "iamb.desktop", dest = "assets/iamb.desktop", mode = "644" },
+    { source = "config.example.toml", dest = "assets/config.example.toml", mode = "644"},
+    { source = "config.full.toml", dest = "assets/config.full.toml", mode = "644"},
+    { source = "docs/iamb.svg", dest = "assets/iamb.svg", mode = "644"},
+    { source = "docs/iamb.metainfo.xml", dest = "assets/iamb.metainfo.xml", mode = "644"},
 ]

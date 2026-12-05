@@ -33,24 +33,19 @@ pub fn previews(store: &ProgramStore) -> &PreviewManager {
 
 /// The images a message shows, which need loading before they can be drawn.
 fn sources(info: &RoomInfo, msg: &Message) -> Vec<(MediaSource, PreviewKind)> {
-    let mut sources = vec![];
-
-    if let Some(source) = msg.image_preview() {
-        sources.push((source.clone(), PreviewKind::Message));
-    }
-
-    let reply = msg
+    let mut sources = msg
         .reply_to()
         .or_else(|| msg.thread_root())
         .and_then(|event_id| info.get_event(&event_id))
-        .and_then(|reply| reply.image_preview());
-    if let Some(source) = reply {
-        sources.push((source.clone(), PreviewKind::Message));
-    }
+        .into_iter()
+        .chain(std::iter::once(msg))
+        .flat_map(|msg| msg.image_previews())
+        .map(|(source, kind)| (source.clone(), kind))
+        .collect::<Vec<_>>();
 
     if let Some(event_id) = msg.event.event_id() {
         let reactions = info.get_reaction_images(event_id);
-        sources.extend(reactions.map(|source| (source.clone(), PreviewKind::Reaction)));
+        sources.extend(reactions.map(|source| (source.clone(), PreviewKind::Emoji)));
     }
 
     sources

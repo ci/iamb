@@ -120,7 +120,7 @@ impl Promptable<ProgramContext, ProgramStore, IambInfo> for BookmarkItem {
                     .map(ToOwned::to_owned);
 
                 let room = IambId::Room(self.entry.room_id.clone().into(), thread.into());
-                let open = WindowAction::Switch(OpenTarget::Application(room));
+                let open = WindowAction::Switch(OpenTarget::Application(room), OpenFlags::NONE);
                 let jump = TimelineAction::GotoEvent(self.entry.event_id.clone());
 
                 Ok(vec![

@@ -21,8 +21,10 @@ use crate::config::EncryptionIndicatorLocation;
 use crate::prelude::*;
 use crate::windows::room::chat::ChatState;
 use crate::windows::room::message::{MessageState, MessageWidget};
-use crate::windows::room::not_joined::{NotJoined, NotJoinedState};
+use crate::windows::room::not_joined::NotJoined;
 use crate::windows::room::space::{Space, SpaceState};
+
+pub use crate::windows::room::not_joined::NotJoinedState;
 
 pub(crate) mod chat;
 mod message;
@@ -660,7 +662,7 @@ pub async fn room_command(
                     "Cannot show a single alias; use `:room aliases show` instead.".into()
                 },
                 RoomField::UserName => {
-                    let user_id = &store.application.settings.profile.user_id;
+                    let user_id = &store.application.settings.user_id;
                     let Some(member) = room.get_member(user_id).await.map_err(IambError::from)?
                     else {
                         let msg = "Cannot find membership data".into();
@@ -701,7 +703,7 @@ pub async fn room_command(
             let response = worker.client.send(request).await.map_err(IambError::from)?;
             let id = IambId::Room(response.replacement_room.into(), RoomView::Main);
             let target = OpenTarget::Application(id);
-            let act = WindowAction::Switch(target);
+            let act = WindowAction::Switch(target, OpenFlags::NONE);
 
             Ok(vec![(act.into(), ctx)])
         },
@@ -768,8 +770,8 @@ impl RoomState {
         }
     }
 
-    pub fn not_joined(alias: OwnedRoomOrAliasId, store: &mut ProgramStore) -> Self {
-        Self::from(NotJoinedState::new(alias, store))
+    pub fn not_joined(alias: OwnedRoomOrAliasId, store: &mut ProgramStore) -> NotJoinedState {
+        NotJoinedState::new(alias, store)
     }
 
     pub fn window_id(&self) -> IambId {
@@ -807,7 +809,7 @@ impl RoomState {
             } else {
                 room.room_id().to_owned().into()
             };
-            *self = Self::not_joined(alias_id, store);
+            *self = Self::not_joined(alias_id, store).into();
         }
 
         match self {
@@ -842,7 +844,12 @@ impl RoomState {
         if let Ok(Some(inviter)) = &inviter {
             let info = store.application.rooms.get_or_default(room_id.to_owned());
             invited.push(Span::from(" by "));
-            invited.push(store.application.settings.get_user_span(inviter.user_id(), info));
+            invited.push(
+                store
+                    .application
+                    .settings
+                    .get_user_span(inviter.user_id(), info.display_names.get(inviter.user_id())),
+            );
         }
 
         let l1 = Line::from(invited);
@@ -918,14 +925,14 @@ impl RoomState {
         }
     }
 
-    pub async fn join_command(
+    pub fn join_command(
         &mut self,
         act: JoinAction,
         ctx: ProgramContext,
         store: &mut ProgramStore,
     ) -> IambResult<Vec<(Action<IambInfo>, ProgramContext)>> {
         if let RoomState::NotJoined(nj) = self {
-            nj.join_command(act, ctx, store).await
+            nj.join_command(act, ctx, store)
         } else {
             Err(IambError::NoSelectedSpace.into())
         }
